@@ -6,9 +6,15 @@ walks your repo on demand (respecting `.gitignore` and skipping secrets like `.e
 
 indexes python, ts/js, java, lua, blood, zig, sql (`create`/`alter table`, views, indexes), json/toml/yaml keys, and markdown headings.
 
-## build
+## install
 
-needs blood `0.0.26+` and clang `16+`:
+prebuilt binary (linux x86_64, macos arm64):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ZeengFong/bctx/main/install.sh | sh
+```
+
+or build from source (needs blood `0.0.26+` and clang `16+`):
 
 ```sh
 blood check && blood test && blood build -o ./bctx

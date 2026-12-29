@@ -1,0 +1,117 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.26"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            blood_host: linux-x86_64
+            cpu_env: ""
+          - os: macos-15
+            target: macos-arm64
+            blood_host: macos-arm64
+            cpu_env: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ensure clang 16+
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version | head -n 2
+
+      - name: install blood
+        run: |
+          set -eu
+          archive="blood-${BLOOD_VERSION}-${{ matrix.blood_host }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp="${RUNNER_TEMP}/blood-dl"
+          dir="${RUNNER_TEMP}/blood"
+          mkdir -p "$tmp" "$dir"
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (
+            cd "$tmp"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c archive.sha256
+            else
+              shasum -a 256 -c archive.sha256
+            fi
+          )
+          tar -xzf "$tmp/$archive" -C "$dir"
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/blood" --version
+
+      - name: check, test, and build
+        run: |
+          set -eu
+          if [ -n "${{ matrix.cpu_env }}" ]; then
+            export BLOOD_CPU="${{ matrix.cpu_env }}"
+          fi
+          blood check
+          blood test
+          blood build -o ./bctx
+          chmod 0755 ./bctx
+
+      - name: package tarball
+        run: |
+          set -eu
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          name="bctx-${tag}-${{ matrix.target }}.tar.gz"
+          mkdir -p dist
+          tar -czf "dist/$name" bctx LICENSE SKILL.md
+          ls -lh "dist/$name"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bctx-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: checksums and release
+        run: |
+          set -eu
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          cd artifacts
+          sha256sum bctx-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$tag" --repo "${{ github.repository }}" --clobber bctx-*.tar.gz SHA256SUMS.txt
+          else
+            gh release create "$tag" --repo "${{ github.repository }}" --title "$tag" --generate-notes bctx-*.tar.gz SHA256SUMS.txt
+          fi
