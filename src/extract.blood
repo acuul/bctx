@@ -1,0 +1,1156 @@
+namespace bctx
+
+/// Counts leading spaces (tab counts as 4) for indentation-sensitive languages.
+priv fn indent_width(line: str) -> u64 {
+    let w: u64 = 0u64
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if b == ' ' {
+            w += 1u64
+        } else if b == '\t' {
+            w += 4u64
+        } else {
+            break
+        }
+    }
+    w
+}
+
+/// Returns true if a line is blank or starts with the given comment prefix after trimming.
+priv fn is_blank_or_comment(trimmed: str, prefix: str) -> bool {
+    trimmed.is_empty() || trimmed.starts_with(prefix)
+}
+
+/// Extracts an identifier starting at byte offset `start` in `s`.
+priv fn read_ident(s: str, start: u64) -> str {
+    let len = s.len()
+    let i = start
+    while i < len && is_hspace(s.byte(i)) {
+        i += 1u64
+    }
+    if i >= len {
+        return ""
+    }
+    let first = s.byte(i)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_') {
+        return ""
+    }
+    let j = i + 1u64
+    while j < len && is_ident_byte(s.byte(j)) {
+        j += 1u64
+    }
+    s[i..j].clone()
+}
+
+/// Extracts a dotted/method identifier starting at `start` (e.g. `Foo.bar` or `M:baz`).
+priv fn read_dotted_ident(s: str, start: u64) -> str {
+    let len = s.len()
+    let i = start
+    while i < len && is_hspace(s.byte(i)) {
+        i += 1u64
+    }
+    if i >= len {
+        return ""
+    }
+    let first = s.byte(i)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_') {
+        return ""
+    }
+    let j = i + 1u64
+    while j < len {
+        let b = s.byte(j)
+        if is_ident_byte(b) || b == '.' || b == ':' {
+            j += 1u64
+        } else {
+            break
+        }
+    }
+    let raw = s[i..j].clone()
+    while raw.ends_with(".") || raw.ends_with(":") {
+        raw = raw[0u64..(raw.len() - 1u64)].clone()
+    }
+    raw
+}
+
+/// Returns the leaf name after the last `.` or `:`.
+priv fn last_segment(dotted: str) -> str {
+    let i = dotted.len()
+    while i > 0u64 {
+        let idx = i - 1u64
+        let b = dotted.byte(idx)
+        if b == '.' || b == ':' {
+            return dotted[i..dotted.len()].clone()
+        }
+        i = idx
+    }
+    dotted.clone()
+}
+
+/// Extracts a quoted string literal starting at `quote_idx` (handles `\` escapes).
+priv fn read_quoted(s: str, quote_idx: u64) -> Option<str> {
+    if quote_idx >= s.len() {
+        return .None
+    }
+    let q = s.byte(quote_idx)
+    if q != '"' && q != '\'' && q != '`' {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let i = quote_idx + 1u64
+    let len = s.len()
+    while i < len {
+        let b = s.byte(i)
+        if b == '\\' && (i + 1u64) < len {
+            out.push_byte(s.byte(i + 1u64))
+            i += 2u64
+            continue
+        }
+        if b == q {
+            let text = out.to_str() catch { _ => return .None }
+            return .Some(text)
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the end line (1-indexed) of a brace-delimited block starting at `start_idx` (0-indexed).
+/// Handles line comments (`//`), block comments (`/* */`), and quoted strings safely.
+priv fn find_brace_end(lines: [str], start_idx: u64) -> u64 {
+    let depth: i64 = 0i64
+    let seen_open = false
+    let in_block_comment = false
+    let n = lines.len()
+    let li = start_idx
+    while li < n {
+        let line = lines[li]
+        let len = line.len()
+        let i: u64 = 0u64
+        let in_str: u8 = 0u8
+        while i < len {
+            let b = line.byte(i)
+            if in_block_comment {
+                if b == '*' && (i + 1u64) < len && line.byte(i + 1u64) == '/' {
+                    in_block_comment = false
+                    i += 2u64
+                    continue
+                }
+                i += 1u64
+                continue
+            }
+            if in_str != 0u8 {
+                if b == '\\' && (i + 1u64) < len {
+                    i += 2u64
+                    continue
+                }
+                if b == in_str {
+                    in_str = 0u8
+                }
+                i += 1u64
+                continue
+            }
+            if b == '/' && (i + 1u64) < len {
+                let next = line.byte(i + 1u64)
+                if next == '/' {
+                    break
+                }
+                if next == '*' {
+                    in_block_comment = true
+                    i += 2u64
+                    continue
+                }
+            }
+            if b == '"' || b == '\'' || b == '`' {
+                in_str = b
+                i += 1u64
+                continue
+            }
+            if b == '{' {
+                depth += 1i64
+                seen_open = true
+            } else if b == '}' {
+                if seen_open {
+                    depth -= 1i64
+                    if depth <= 0i64 {
+                        return li + 1u64
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if !seen_open && li > start_idx + 3u64 {
+            return start_idx + 1u64
+        }
+        if !seen_open && line.trim().ends_with(";") {
+            return li + 1u64
+        }
+        li += 1u64
+    }
+    if n == 0u64 { 1u64 } else { n }
+}
+
+/// Finds the end line (1-indexed) of an indentation-delimited block (Python/YAML).
+priv fn find_indent_end(lines: [str], start_idx: u64, base_indent: u64, comment_prefix: str) -> u64 {
+    let last_content = start_idx + 1u64
+    let i = start_idx + 1u64
+    while i < lines.len() {
+        let trimmed = lines[i].trim()
+        if is_blank_or_comment(trimmed, comment_prefix) {
+            i += 1u64
+            continue
+        }
+        if indent_width(lines[i]) <= base_indent {
+            break
+        }
+        last_content = i + 1u64
+        i += 1u64
+    }
+    last_content
+}
+
+/// Common language keyword filter for reference extraction.
+priv fn is_keyword(name: str) -> bool {
+    name == "if"
+        || name == "else"
+        || name == "elif"
+        || name == "for"
+        || name == "while"
+        || name == "loop"
+        || name == "match"
+        || name == "switch"
+        || name == "case"
+        || name == "return"
+        || name == "break"
+        || name == "continue"
+        || name == "fn"
+        || name == "def"
+        || name == "function"
+        || name == "class"
+        || name == "struct"
+        || name == "enum"
+        || name == "trait"
+        || name == "impl"
+        || name == "pub"
+        || name == "priv"
+        || name == "let"
+        || name == "var"
+        || name == "const"
+        || name == "mut"
+        || name == "move"
+        || name == "view"
+        || name == "new"
+        || name == "this"
+        || name == "self"
+        || name == "super"
+        || name == "true"
+        || name == "false"
+        || name == "null"
+        || name == "none"
+        || name == "None"
+        || name == "Some"
+        || name == "Ok"
+        || name == "Err"
+        || name == "try"
+        || name == "catch"
+        || name == "finally"
+        || name == "throw"
+        || name == "fail"
+        || name == "fails"
+        || name == "needs"
+        || name == "provide"
+        || name == "defer"
+        || name == "errdefer"
+        || name == "import"
+        || name == "from"
+        || name == "export"
+        || name == "assert"
+        || name == "async"
+        || name == "await"
+        || name == "type"
+        || name == "interface"
+        || name == "extends"
+        || name == "implements"
+        || name == "and"
+        || name == "or"
+        || name == "not"
+        || name == "in"
+        || name == "is"
+        || name == "as"
+        || name == "of"
+        || name == "do"
+        || name == "then"
+        || name == "end"
+        || name == "local"
+        || name == "nil"
+        || name == "void"
+        || name == "int"
+        || name == "str"
+        || name == "bool"
+        || name == "u8"
+        || name == "u16"
+        || name == "u32"
+        || name == "u64"
+        || name == "i32"
+        || name == "i64"
+        || name == "f64"
+        || name == "usize"
+        || name == "isize"
+        || name == "print"
+        || name == "println"
+        || name == "len"
+        || name == "range"
+        || name == "list"
+        || name == "dict"
+        || name == "set"
+        || name == "sizeof"
+        || name == "typeof"
+}
+
+priv fn match_bytes_at(hay: str, at: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if nlen == 0u64 || (at + nlen) > hay.len() {
+        return false
+    }
+    for k in 0u64..nlen {
+        if hay.byte(at + k) != needle.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts identifier calls (`ident(`) from a single code line, skipping comments & string literals.
+priv fn scan_line_calls(
+    path: str,
+    line_no: u64,
+    line: str,
+    comment_prefix: str,
+    mut refs: Vec<RefSite>,
+    mut seen: Set<str>,
+) {
+    let len = line.len()
+    let i: u64 = 0u64
+    let in_str: u8 = 0u8
+    while i < len {
+        let b = line.byte(i)
+        if in_str != 0u8 {
+            if b == '\\' && (i + 1u64) < len {
+                i += 2u64
+                continue
+            }
+            if b == in_str {
+                in_str = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if match_bytes_at(line, i, comment_prefix) {
+            break
+        }
+        if b == '"' || b == '\'' || b == '`' {
+            in_str = b
+            i += 1u64
+            continue
+        }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            let start = i
+            i += 1u64
+            while i < len && is_ident_byte(line.byte(i)) {
+                i += 1u64
+            }
+            // Skip spaces before '('
+            let k = i
+            while k < len && is_hspace(line.byte(k)) {
+                k += 1u64
+            }
+            if k < len && line.byte(k) == '(' {
+                let name = line[start..i].clone()
+                if name.len() >= 2u64 && !is_keyword(name) {
+                    if !seen.contains(name) {
+                        seen.insert(name.clone())
+                        refs.push(RefSite { path: path.clone(), name, line: line_no })
+                    }
+                }
+            }
+            continue
+        }
+        i += 1u64
+    }
+}
+
+priv fn push_sym(
+    mut out: Vec<Symbol>,
+    path: str,
+    name: str,
+    kind: str,
+    line_start: u64,
+    line_end: u64,
+    raw_sig: str,
+    parent: str,
+) {
+    if name.is_empty() {
+        return
+    }
+    let sig = clamp_utf8(raw_sig.trim(), 160u64)
+    let end_l = if line_end < line_start { line_start } else { line_end }
+    out.push(Symbol {
+        path: path.clone(),
+        name: name.clone(),
+        kind: kind.clone(),
+        line_start,
+        line_end: end_l,
+        signature: sig,
+        parent: parent.clone(),
+    })
+}
+
+priv fn extract_python(path: str, lines: [str], mut res: ExtractResult) {
+    let class_stack: Vec<(u64, str)> = []
+    for idx in 0u64..lines.len() {
+        let line = lines[idx]
+        let trimmed = line.trim()
+        let line_no = idx + 1u64
+        if is_blank_or_comment(trimmed, "#") {
+            continue
+        }
+        let ind = indent_width(line)
+        while class_stack.len() > 0u64 {
+            let last_i = class_stack.len() - 1u64
+            let (ci, _cn) = class_stack[last_i]
+            if ind <= ci {
+                let _ = class_stack.pop() ?? (0u64, "")
+            } else {
+                break
+            }
+        }
+        let parent = if class_stack.len() > 0u64 {
+            let (_ci, cn) = class_stack[class_stack.len() - 1u64]
+            cn.clone()
+        } else {
+            ""
+        }
+
+        if trimmed.starts_with("import ") {
+            let target = trimmed[7u64..trimmed.len()].trim()
+            res.imports.push(ImportEdge { path: path.clone(), target, line: line_no })
+            continue
+        }
+        if trimmed.starts_with("from ") {
+            let rest = trimmed[5u64..trimmed.len()].clone()
+            let sp = rest.find(" ") catch { _ => rest.len() }
+            let mod_name = rest[0u64..sp].trim()
+            if !mod_name.is_empty() {
+                res.imports.push(ImportEdge { path: path.clone(), target: mod_name, line: line_no })
+            }
+            continue
+        }
+        if trimmed.starts_with("class ") {
+            let name = read_ident(trimmed, 6u64)
+            let end_l = find_indent_end(lines, idx, ind, "#")
+            push_sym(mut res.symbols, path, name.clone(), "class", line_no, end_l, trimmed, parent)
+            class_stack.push((ind, name))
+            continue
+        }
+        let def_off: u64 = std.u64.MAX
+        if trimmed.starts_with("def ") {
+            def_off = 4u64
+        } else if trimmed.starts_with("async def ") {
+            def_off = 10u64
+        }
+        if def_off != std.u64.MAX {
+            let name = read_ident(trimmed, def_off)
+            let kind = if parent.is_empty() { "fn" } else { "method" }
+            let end_l = find_indent_end(lines, idx, ind, "#")
+            push_sym(mut res.symbols, path, name, kind, line_no, end_l, trimmed, parent)
+            continue
+        }
+        let seen: Set<str> = Set.new()
+        scan_line_calls(path, line_no, line, "#", mut res.refs, mut seen)
+    }
+}
+
+priv fn strip_js_mods(s: str) -> str {
+    let t = s.trim()
+    let changed = true
+    while changed {
+        changed = false
+        if t.starts_with("export ") {
+            t = t[7u64..t.len()].trim()
+            changed = true
+        } else if t.starts_with("default ") {
+            t = t[8u64..t.len()].trim()
+            changed = true
+        } else if t.starts_with("async ") {
+            t = t[6u64..t.len()].trim()
+            changed = true
+        } else if t.starts_with("declare ") {
+            t = t[8u64..t.len()].trim()
+            changed = true
+        } else if t.starts_with("abstract ") {
+            t = t[9u64..t.len()].trim()
+            changed = true
+        }
+    }
+    t
+}
+
+priv fn extract_js_ts(path: str, lines: [str], mut res: ExtractResult) {
+    for idx in 0u64..lines.len() {
+        let line = lines[idx]
+        let trimmed = line.trim()
+        let line_no = idx + 1u64
+        if is_blank_or_comment(trimmed, "//") || trimmed.starts_with("*") || trimmed.starts_with("/*") {
+            continue
+        }
+        if trimmed.starts_with("import ") {
+            let fpos = trimmed.find("from ") catch { _ => std.u64.MAX }
+            if fpos != std.u64.MAX {
+                let tail = trimmed[(fpos + 5u64)..trimmed.len()].trim()
+                if read_quoted(tail, 0u64) is .Some(target) {
+                    res.imports.push(ImportEdge { path: path.clone(), target, line: line_no })
+                }
+            }
+            continue
+        }
+        let body = strip_js_mods(trimmed)
+        let matched = false
+        if body.starts_with("function ") || body.starts_with("function*") {
+            let off = if body.starts_with("function*") { 9u64 } else { 9u64 }
+            let name = read_ident(body, off)
+            if !name.is_empty() {
+                let end_l = find_brace_end(lines, idx)
+                push_sym(mut res.symbols, path, name, "fn", line_no, end_l, trimmed, "")
+                matched = true
+            }
+        } else if body.starts_with("class ") {
+            let name = read_ident(body, 6u64)
+            if !name.is_empty() {
+                let end_l = find_brace_end(lines, idx)
+                push_sym(mut res.symbols, path, name, "class", line_no, end_l, trimmed, "")
+                matched = true
+            }
+        } else if body.starts_with("interface ") {
+            let name = read_ident(body, 10u64)
+            if !name.is_empty() {
+                let end_l = find_brace_end(lines, idx)
+                push_sym(mut res.symbols, path, name, "interface", line_no, end_l, trimmed, "")
+                matched = true
+            }
+        } else if body.starts_with("type ") {
+            let name = read_ident(body, 5u64)
+            if !name.is_empty() && body.contains("=") {
+                let end_l = if body.contains("{") { find_brace_end(lines, idx) } else { line_no }
+                push_sym(mut res.symbols, path, name, "type", line_no, end_l, trimmed, "")
+                matched = true
+            }
+        } else if body.starts_with("enum ") {
+            let name = read_ident(body, 5u64)
+            if !name.is_empty() {
+                let end_l = find_brace_end(lines, idx)
+                push_sym(mut res.symbols, path, name, "enum", line_no, end_l, trimmed, "")
+                matched = true
+            }
+        } else if body.starts_with("const ") {
+            let name = read_ident(body, 6u64)
+            if !name.is_empty() && (body.contains("=>") || body.contains("= function")) {
+                let end_l = if body.contains("{") { find_brace_end(lines, idx) } else { line_no }
+                push_sym(mut res.symbols, path, name, "fn", line_no, end_l, trimmed, "")
+                matched = true
+            }
+        }
+        let _ = matched
+        let seen: Set<str> = Set.new()
+        scan_line_calls(path, line_no, line, "//", mut res.refs, mut seen)
+    }
+}
+
+priv fn strip_java_mods(s: str) -> str {
+    let t = s.trim()
+    let changed = true
+    while changed {
+        changed = false
+        let prefixes: Vec<str> = ["public ", "private ", "protected ", "static ", "final ", "abstract ", "synchronized ", "native ", "default "]
+        for p in prefixes {
+            if t.starts_with(p) {
+                t = t[p.len()..t.len()].trim()
+                changed = true
+                break
+            }
+        }
+    }
+    t
+}
+
+priv fn extract_java(path: str, lines: [str], mut res: ExtractResult) {
+    let cur_class = ""
+    for idx in 0u64..lines.len() {
+        let line = lines[idx]
+        let trimmed = line.trim()
+        let line_no = idx + 1u64
+        if is_blank_or_comment(trimmed, "//") || trimmed.starts_with("*") || trimmed.starts_with("/*") || trimmed.starts_with("@") {
+            continue
+        }
+        if trimmed.starts_with("import ") {
+            let raw_t = trimmed[7u64..trimmed.len()].clone()
+            let target = raw_t.replace(";", "").trim().clone()
+            res.imports.push(ImportEdge { path: path.clone(), target, line: line_no })
+            continue
+        }
+        let body = strip_java_mods(trimmed)
+        if body.starts_with("class ") {
+            let name = read_ident(body, 6u64)
+            let end_l = find_brace_end(lines, idx)
+            push_sym(mut res.symbols, path, name.clone(), "class", line_no, end_l, trimmed, "")
+            cur_class = name
+            continue
+        }
+        if body.starts_with("interface ") {
+            let name = read_ident(body, 10u64)
+            let end_l = find_brace_end(lines, idx)
+            push_sym(mut res.symbols, path, name.clone(), "interface", line_no, end_l, trimmed, "")
+            cur_class = name
+            continue
+        }
+        if body.starts_with("enum ") {
+            let name = read_ident(body, 5u64)
+            let end_l = find_brace_end(lines, idx)
+            push_sym(mut res.symbols, path, name.clone(), "enum", line_no, end_l, trimmed, "")
+            cur_class = name
+            continue
+        }
+        if body.starts_with("record ") {
+            let name = read_ident(body, 7u64)
+            let end_l = find_brace_end(lines, idx)
+            push_sym(mut res.symbols, path, name.clone(), "type", line_no, end_l, trimmed, "")
+            cur_class = name
+            continue
+        }
+        // Heuristic for method declaration: contains '(' and ends with '{' or ') {'
+        let ppos = body.find("(") catch { _ => std.u64.MAX }
+        if ppos != std.u64.MAX && body.contains("{") && !body.starts_with("if") && !body.starts_with("for") && !body.starts_with("while") && !body.starts_with("switch") && !body.starts_with("try") && !body.starts_with("catch") && !body.contains("=") {
+            // Walk backwards from '(' to read method name
+            let e = ppos
+            while e > 0u64 && is_hspace(body.byte(e - 1u64)) {
+                e -= 1u64
+            }
+            let s = e
+            while s > 0u64 && is_ident_byte(body.byte(s - 1u64)) {
+                s -= 1u64
+            }
+            if s < e {
+                let name = body[s..e].clone()
+                if !is_keyword(name) {
+                    let end_l = find_brace_end(lines, idx)
+                    push_sym(mut res.symbols, path, name, "method", line_no, end_l, trimmed, cur_class)
+                }
+            }
+        }
+        let seen: Set<str> = Set.new()
+        scan_line_calls(path, line_no, line, "//", mut res.refs, mut seen)
+    }
+}
+
+priv fn find_lua_end(lines: [str], start_idx: u64) -> u64 {
+    let depth: i64 = 1i64
+    let i = start_idx + 1u64
+    while i < lines.len() {
+        let trimmed = lines[i].trim()
+        if !is_blank_or_comment(trimmed, "--") {
+            let toks = trimmed.split(" ")
+            for t in toks {
+                if t == "function" || t == "if" || t == "for" || t == "while" || t == "repeat" {
+                    depth += 1i64
+                } else if t == "end" || t == "until" {
+                    depth -= 1i64
+                    if depth <= 0i64 {
+                        return i + 1u64
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if lines.len() == 0u64 { 1u64 } else { lines.len() }
+}
+
+priv fn extract_lua(path: str, lines: [str], mut res: ExtractResult) {
+    for idx in 0u64..lines.len() {
+        let line = lines[idx]
+        let trimmed = line.trim()
+        let line_no = idx + 1u64
+        if is_blank_or_comment(trimmed, "--") {
+            continue
+        }
+        let rpos = trimmed.find("require") catch { _ => std.u64.MAX }
+        if rpos != std.u64.MAX {
+            let tail = trimmed[(rpos + 7u64)..trimmed.len()].trim()
+            if tail.starts_with("(") {
+                let inner = tail[1u64..tail.len()].trim()
+                if read_quoted(inner, 0u64) is .Some(target) {
+                    res.imports.push(ImportEdge { path: path.clone(), target, line: line_no })
+                }
+            } else if read_quoted(tail, 0u64) is .Some(target) {
+                res.imports.push(ImportEdge { path: path.clone(), target, line: line_no })
+            }
+        }
+        let foff: u64 = std.u64.MAX
+        if trimmed.starts_with("local function ") {
+            foff = 15u64
+        } else if trimmed.starts_with("function ") {
+            foff = 9u64
+        }
+        if foff != std.u64.MAX {
+            let full = read_dotted_ident(trimmed, foff)
+            if !full.is_empty() {
+                let name = last_segment(full)
+                let end_l = if trimmed.ends_with("end") { line_no } else { find_lua_end(lines, idx) }
+                push_sym(mut res.symbols, path, name, "fn", line_no, end_l, trimmed, "")
+            }
+        }
+        let seen: Set<str> = Set.new()
+        scan_line_calls(path, line_no, line, "--", mut res.refs, mut seen)
+    }
+}
+
+priv fn strip_blood_mods(s: str) -> str {
+    let t = s.trim()
+    let changed = true
+    while changed {
+        changed = false
+        let prefixes: Vec<str> = ["pub ", "priv ", "linear ", "shareable ", "extern ", "unsafe "]
+        for p in prefixes {
+            if t.starts_with(p) {
+                t = t[p.len()..t.len()].trim()
+                changed = true
+                break
+            }
+        }
+    }
+    t
+}
+
+priv fn extract_blood(path: str, lines: [str], mut res: ExtractResult) {
+    for idx in 0u64..lines.len() {
+        let line = lines[idx]
+        let trimmed = line.trim()
+        let line_no = idx + 1u64
+        if is_blank_or_comment(trimmed, "//") || trimmed.starts_with("///") {
+            continue
+        }
+        let body = strip_blood_mods(trimmed)
+        let is_decl = false
+        if body.starts_with("fn ") {
+            let full = read_dotted_ident(body, 3u64)
+            let name = last_segment(full)
+            if !name.is_empty() {
+                let end_l = find_brace_end(lines, idx)
+                push_sym(mut res.symbols, path, name, "fn", line_no, end_l, trimmed, "")
+                is_decl = true
+            }
+        } else if body.starts_with("struct ") {
+            let name = last_segment(read_dotted_ident(body, 7u64))
+            if !name.is_empty() {
+                let end_l = find_brace_end(lines, idx)
+                push_sym(mut res.symbols, path, name, "struct", line_no, end_l, trimmed, "")
+                is_decl = true
+            }
+        } else if body.starts_with("enum ") {
+            let name = last_segment(read_dotted_ident(body, 5u64))
+            if !name.is_empty() {
+                let end_l = find_brace_end(lines, idx)
+                push_sym(mut res.symbols, path, name, "enum", line_no, end_l, trimmed, "")
+                is_decl = true
+            }
+        } else if body.starts_with("trait ") {
+            let name = last_segment(read_dotted_ident(body, 6u64))
+            if !name.is_empty() {
+                let end_l = find_brace_end(lines, idx)
+                push_sym(mut res.symbols, path, name, "trait", line_no, end_l, trimmed, "")
+                is_decl = true
+            }
+        } else if body.starts_with("service ") {
+            let name = last_segment(read_dotted_ident(body, 8u64))
+            if !name.is_empty() {
+                let end_l = find_brace_end(lines, idx)
+                push_sym(mut res.symbols, path, name, "service", line_no, end_l, trimmed, "")
+                is_decl = true
+            }
+        } else if body.starts_with("layer ") {
+            let name = last_segment(read_dotted_ident(body, 6u64))
+            if !name.is_empty() {
+                let end_l = find_brace_end(lines, idx)
+                push_sym(mut res.symbols, path, name, "layer", line_no, end_l, trimmed, "")
+                is_decl = true
+            }
+        } else if body.starts_with("const ") {
+            let name = last_segment(read_dotted_ident(body, 6u64))
+            if !name.is_empty() {
+                push_sym(mut res.symbols, path, name, "const", line_no, line_no, trimmed, "")
+                is_decl = true
+            }
+        }
+        if !is_decl {
+            let seen: Set<str> = Set.new()
+            scan_line_calls(path, line_no, line, "//", mut res.refs, mut seen)
+        }
+    }
+}
+
+priv fn extract_zig(path: str, lines: [str], mut res: ExtractResult) {
+    for idx in 0u64..lines.len() {
+        let line = lines[idx]
+        let trimmed = line.trim()
+        let line_no = idx + 1u64
+        if is_blank_or_comment(trimmed, "//") {
+            continue
+        }
+        // Extract @import("...") neighbors
+        let imp_pos = trimmed.find("@import(") catch { _ => std.u64.MAX }
+        if imp_pos != std.u64.MAX {
+            let tail = trimmed[(imp_pos + 8u64)..trimmed.len()].trim()
+            if read_quoted(tail, 0u64) is .Some(target) {
+                res.imports.push(ImportEdge { path: path.clone(), target, line: line_no })
+            }
+        }
+        let body = trimmed.clone()
+        if body.starts_with("pub ") {
+            body = body[4u64..body.len()].trim()
+        }
+        let is_decl = false
+        if body.starts_with("fn ") {
+            let name = read_ident(body, 3u64)
+            if !name.is_empty() {
+                let end_l = find_brace_end(lines, idx)
+                push_sym(mut res.symbols, path, name, "fn", line_no, end_l, trimmed, "")
+                is_decl = true
+            }
+        } else if body.starts_with("const ") {
+            let name = read_ident(body, 6u64)
+            if !name.is_empty() && (body.contains("= struct") || body.contains("= enum") || body.contains("= union")) {
+                let kind = if body.contains("= enum") { "enum" } else if body.contains("= union") { "type" } else { "struct" }
+                let end_l = find_brace_end(lines, idx)
+                push_sym(mut res.symbols, path, name, kind, line_no, end_l, trimmed, "")
+                is_decl = true
+            }
+        }
+        if !is_decl {
+            let seen: Set<str> = Set.new()
+            scan_line_calls(path, line_no, line, "//", mut res.refs, mut seen)
+        }
+    }
+}
+
+priv fn extract_sql(path: str, lines: [str], mut res: ExtractResult) {
+    let re_table: Option<regex.Matcher> = try {
+        Option.Some(regex.Matcher.compile("(?i)^\\s*(CREATE|ALTER)\\s+(?:(?:TEMP|TEMPORARY|UNIQUE|OR\\s+REPLACE)\\s+)*(TABLE|VIEW|INDEX)\\s+(?:IF\\s+(?:NOT\\s+)?EXISTS\\s+)?([A-Za-z_][A-Za-z0-9_.\"`]*)", regex.CompileOptions { budget: .Runtime })?)
+    } catch {
+        _ => Option.None,
+    }
+    for idx in 0u64..lines.len() {
+        let line = lines[idx]
+        let trimmed = line.trim()
+        let line_no = idx + 1u64
+        if is_blank_or_comment(trimmed, "--") {
+            continue
+        }
+        if re_table is .Some(m) {
+            if m.captures(line) is .Some(caps) {
+                let verb = match caps.get(1u64) {
+                    .Some(sp) => to_ascii_lower(line[sp.lo..sp.hi].clone()),
+                    .None => "",
+                }
+                let kind_raw = match caps.get(2u64) {
+                    .Some(sp) => to_ascii_lower(line[sp.lo..sp.hi].clone()),
+                    .None => "table",
+                }
+                let name_raw = match caps.get(3u64) {
+                    .Some(sp) => {
+                        let tmp = line[sp.lo..sp.hi].clone()
+                        tmp.replace("\"", "").replace("`", "")
+                    },
+                    .None => "",
+                }
+                let kind = if verb == "alter" { "alter_table" } else { kind_raw }
+                let end_l = line_no
+                let j = idx
+                while j < lines.len() {
+                    if lines[j].contains(";") {
+                        end_l = j + 1u64
+                        break
+                    }
+                    j += 1u64
+                }
+                push_sym(mut res.symbols, path, name_raw, kind, line_no, end_l, trimmed, "")
+                continue
+            }
+        }
+        // Fallback line-oriented SQL scanner if regex didn't match
+        let lower = to_ascii_lower(trimmed)
+        if lower.starts_with("create table ") || lower.starts_with("create view ") || lower.starts_with("create index ") || lower.starts_with("alter table ") {
+            let parts = trimmed.split(" ")
+            let last_tok = ""
+            for p in parts {
+                let cp = p.trim()
+                if !cp.is_empty() {
+                    let lp = to_ascii_lower(cp)
+                    if lp != "create" && lp != "alter" && lp != "table" && lp != "view" && lp != "index" && lp != "if" && lp != "not" && lp != "exists" && lp != "unique" && lp != "temp" && lp != "temporary" {
+                        let cut = cp.find("(") catch { _ => cp.len() }
+                        let tok = cp[0u64..cut].clone()
+                        last_tok = tok.replace("\"", "").replace("`", "").replace(";", "")
+                        break
+                    }
+                }
+            }
+            if !last_tok.is_empty() {
+                let kind = if lower.starts_with("alter ") { "alter_table" } else if lower.contains(" view ") { "view" } else if lower.contains(" index ") { "index" } else { "table" }
+                push_sym(mut res.symbols, path, last_tok, kind, line_no, line_no, trimmed, "")
+            }
+        }
+    }
+}
+
+priv fn extract_json(path: str, lines: [str], mut res: ExtractResult) {
+    let key_stack: Vec<(i64, str)> = []
+    let depth: i64 = 0i64
+    for idx in 0u64..lines.len() {
+        let line = lines[idx]
+        let trimmed = line.trim()
+        let line_no = idx + 1u64
+        if trimmed.is_empty() {
+            continue
+        }
+        // Extract `"key":` at start of line (handles deeply nested/malformed JSON gracefully)
+        if trimmed.starts_with("\"") {
+            if read_quoted(trimmed, 0u64) is .Some(key) {
+                let after_q = key.len() + 2u64
+                if after_q < trimmed.len() && trimmed.is_char_boundary(after_q) && trimmed[after_q..trimmed.len()].trim().starts_with(":") {
+                    let parent = if key_stack.len() > 0u64 {
+                        let (_d, pk) = key_stack[key_stack.len() - 1u64]
+                        pk.clone()
+                    } else {
+                        ""
+                    }
+                    let full_name = if parent.is_empty() {
+                        key.clone()
+                    } else {
+                        let s = parent.clone()
+                        s.push(".")
+                        s.push(key)
+                        s
+                    }
+                    if depth <= 4i64 {
+                        push_sym(mut res.symbols, path, full_name.clone(), "key", line_no, line_no, trimmed, parent)
+                    }
+                    if trimmed.contains("{") && !trimmed.contains("}") && key_stack.len() < 8u64 {
+                        key_stack.push((depth, full_name))
+                    }
+                }
+            }
+        }
+        let in_str = false
+        for i in 0u64..line.len() {
+            let b = line.byte(i)
+            if in_str {
+                if b == '\\' {
+                    continue
+                }
+                if b == '"' {
+                    in_str = false
+                }
+                continue
+            }
+            if b == '"' {
+                in_str = true
+            } else if b == '{' {
+                depth += 1i64
+            } else if b == '}' {
+                if depth > 0i64 {
+                    depth -= 1i64
+                }
+                while key_stack.len() > 0u64 {
+                    let (kd, _kn) = key_stack[key_stack.len() - 1u64]
+                    if kd >= depth {
+                        let _ = key_stack.pop() ?? (0i64, "")
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn extract_toml(path: str, lines: [str], mut res: ExtractResult) {
+    let section = ""
+    for idx in 0u64..lines.len() {
+        let line = lines[idx]
+        let trimmed = line.trim()
+        let line_no = idx + 1u64
+        if is_blank_or_comment(trimmed, "#") {
+            continue
+        }
+        if trimmed.starts_with("[[") && trimmed.ends_with("]]") && trimmed.len() > 4u64 {
+            let name = trimmed[2u64..(trimmed.len() - 2u64)].trim()
+            section = name.clone()
+            push_sym(mut res.symbols, path, name, "key", line_no, line_no, trimmed, "")
+            continue
+        }
+        if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() > 2u64 {
+            let name = trimmed[1u64..(trimmed.len() - 1u64)].trim()
+            section = name.clone()
+            push_sym(mut res.symbols, path, name, "key", line_no, line_no, trimmed, "")
+            continue
+        }
+        let eq = trimmed.find("=") catch { _ => std.u64.MAX }
+        if eq != std.u64.MAX {
+            let key = trimmed[0u64..eq].trim().replace("\"", "").replace("'", "")
+            if !key.is_empty() {
+                let full = if section.is_empty() {
+                    key.clone()
+                } else {
+                    let s = section.clone()
+                    s.push(".")
+                    s.push(key)
+                    s
+                }
+                push_sym(mut res.symbols, path, full, "key", line_no, line_no, trimmed, section)
+            }
+        }
+    }
+}
+
+priv fn extract_yaml(path: str, lines: [str], mut res: ExtractResult) {
+    let stack: Vec<(u64, str)> = []
+    for idx in 0u64..lines.len() {
+        let line = lines[idx]
+        let trimmed = line.trim()
+        let line_no = idx + 1u64
+        if is_blank_or_comment(trimmed, "#") || trimmed == "---" || trimmed == "..." {
+            continue
+        }
+        if trimmed.starts_with("- ") {
+            continue
+        }
+        let colon = trimmed.find(":") catch { _ => std.u64.MAX }
+        if colon == std.u64.MAX || colon == 0u64 {
+            continue
+        }
+        // Must be key: or key: value (not http://)
+        if (colon + 1u64) < trimmed.len() && trimmed.byte(colon + 1u64) != ' ' && trimmed.byte(colon + 1u64) != '\t' {
+            continue
+        }
+        let key = trimmed[0u64..colon].trim().replace("\"", "").replace("'", "")
+        if key.is_empty() || key.contains(" ") {
+            continue
+        }
+        let ind = indent_width(line)
+        while stack.len() > 0u64 {
+            let (si, _sn) = stack[stack.len() - 1u64]
+            if si >= ind {
+                let _ = stack.pop() ?? (0u64, "")
+            } else {
+                break
+            }
+        }
+        let parent = if stack.len() > 0u64 {
+            let (_si, sn) = stack[stack.len() - 1u64]
+            sn.clone()
+        } else {
+            ""
+        }
+        let full = if parent.is_empty() {
+            key.clone()
+        } else {
+            let s = parent.clone()
+            s.push(".")
+            s.push(key)
+            s
+        }
+        if stack.len() <= 4u64 {
+            let end_l = find_indent_end(lines, idx, ind, "#")
+            push_sym(mut res.symbols, path, full.clone(), "key", line_no, end_l, trimmed, parent)
+        }
+        if stack.len() < 8u64 {
+            stack.push((ind, full))
+        }
+    }
+}
+
+priv fn heading_level(trimmed: str) -> u64 {
+    let n: u64 = 0u64
+    while n < trimmed.len() && n < 6u64 && trimmed.byte(n) == '#' {
+        n += 1u64
+    }
+    if n > 0u64 && n < trimmed.len() && trimmed.byte(n) == ' ' {
+        n
+    } else {
+        0u64
+    }
+}
+
+priv fn extract_markdown(path: str, lines: [str], mut res: ExtractResult) {
+    let in_fence = false
+    let levels: Vec<(u64, u64)> = []
+    for idx in 0u64..lines.len() {
+        let trimmed = lines[idx].trim()
+        let line_no = idx + 1u64
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence
+            continue
+        }
+        if in_fence {
+            continue
+        }
+        let lvl = heading_level(trimmed)
+        if lvl > 0u64 {
+            // Close previous headings of >= level
+            while levels.len() > 0u64 {
+                let (pl, sym_i) = levels[levels.len() - 1u64]
+                if pl >= lvl {
+                    if sym_i < res.symbols.len() {
+                        res.symbols[sym_i].line_end = if line_no > 1u64 { line_no - 1u64 } else { 1u64 }
+                    }
+                    let _ = levels.pop() ?? (0u64, 0u64)
+                } else {
+                    break
+                }
+            }
+            let title = trimmed[lvl..trimmed.len()].trim()
+            let sym_idx = res.symbols.len()
+            let end_l = if lines.len() == 0u64 { line_no } else { lines.len() }
+            push_sym(mut res.symbols, path, title, "heading", line_no, end_l, trimmed, "")
+            levels.push((lvl, sym_idx))
+        }
+    }
+}
+
+/// Extracts symbols, references, and imports from a file's text given its language tag.
+pub fn extract_file(rel_path: str, lang: str, content: str) -> ExtractResult {
+    let res = ExtractResult { symbols: [], refs: [], imports: [] }
+    let lines = content.lines()
+    if lang == "python" {
+        extract_python(rel_path, lines.view_of(), mut res)
+    } else if lang == "ts" || lang == "js" {
+        extract_js_ts(rel_path, lines.view_of(), mut res)
+    } else if lang == "java" {
+        extract_java(rel_path, lines.view_of(), mut res)
+    } else if lang == "lua" {
+        extract_lua(rel_path, lines.view_of(), mut res)
+    } else if lang == "blood" {
+        extract_blood(rel_path, lines.view_of(), mut res)
+    } else if lang == "zig" {
+        extract_zig(rel_path, lines.view_of(), mut res)
+    } else if lang == "sql" {
+        extract_sql(rel_path, lines.view_of(), mut res)
+    } else if lang == "json" {
+        extract_json(rel_path, lines.view_of(), mut res)
+    } else if lang == "toml" {
+        extract_toml(rel_path, lines.view_of(), mut res)
+    } else if lang == "yaml" {
+        extract_yaml(rel_path, lines.view_of(), mut res)
+    } else if lang == "markdown" {
+        extract_markdown(rel_path, lines.view_of(), mut res)
+    }
+    res
+}

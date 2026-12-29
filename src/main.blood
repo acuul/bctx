@@ -1,0 +1,233 @@
+namespace bctx
+
+/// CLI definition using `@derive(cli.Command)`.
+@derive(cli.Command)
+pub enum Cli {
+    /// Rank matching symbols/files and pack tiered context strictly within token budget.
+    Pack {
+        @cli.Command(positional: true, help: "Search query")
+        query: str,
+        @cli.Command(long: "budget", help: "Maximum token budget", default: "2500")
+        budget: u64,
+        @cli.Command(long: "root", help: "Project root directory", default: ".")
+        root: str,
+        @cli.Command(long: "json", help: "Emit JSON output")
+        json: bool,
+    },
+    /// Read exact symbol body or 1-indexed line range with optional if_hash check.
+    Slice {
+        @cli.Command(positional: true, help: "Target file path")
+        file: str,
+        @cli.Command(long: "symbol", help: "Symbol name to slice")
+        symbol: Option<str>,
+        @cli.Command(long: "lines", help: "1-indexed line range start:end")
+        lines: Option<str>,
+        @cli.Command(long: "if-hash", help: "Previous content hash; emits UNCHANGED <hash> if equal")
+        if_hash: Option<str>,
+        @cli.Command(long: "root", help: "Project root directory", default: ".")
+        root: str,
+        @cli.Command(long: "json", help: "Emit JSON output")
+        json: bool,
+    },
+    /// Return symbol definition body plus all call sites in one round-trip.
+    Explain {
+        @cli.Command(positional: true, help: "Symbol name")
+        symbol: str,
+        @cli.Command(long: "budget", help: "Maximum token budget", default: "2500")
+        budget: u64,
+        @cli.Command(long: "root", help: "Project root directory", default: ".")
+        root: str,
+        @cli.Command(long: "json", help: "Emit JSON output")
+        json: bool,
+    },
+    /// Summarize git diff into modified symbols, direct callers, and matching test files.
+    DiffPack {
+        @cli.Command(long: "base", help: "Base git ref to diff against")
+        base: Option<str>,
+        @cli.Command(long: "budget", help: "Maximum token budget", default: "2500")
+        budget: u64,
+        @cli.Command(long: "root", help: "Project root directory", default: ".")
+        root: str,
+        @cli.Command(long: "json", help: "Emit JSON output")
+        json: bool,
+    },
+    /// List .gitignore-aware file tree with language tags and symbol counts.
+    List {
+        @cli.Command(positional: true, help: "Directory to list (default '.')", default: ".")
+        dir: str,
+        @cli.Command(long: "json", help: "Emit JSON output")
+        json: bool,
+    },
+    /// Start stdio JSON-RPC 2.0 MCP server exposing only 'pack' and 'slice'.
+    Mcp {
+        @cli.Command(long: "root", help: "Project root directory", default: ".")
+        root: str,
+    },
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+priv fn dispatch(cmd: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    match cmd {
+        .Pack { query, budget, root, json } => {
+            try {
+                let db_path = ensure_cache_db_path(root)?
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    let res = pack_context(root, query, budget)?
+                    let out = if json {
+                        format_pack_json(mut res)
+                    } else {
+                        format_pack_text(res)
+                    }
+                    if out.ends_with("\n") {
+                        write_stdout(out)?
+                    } else {
+                        write_stdout("$out\n")?
+                    }
+                }
+                0u8
+            } catch {
+                BctxError.Io { message } => { std.sys.Stdio.eprintln("bctx io error: $message"); 1u8 },
+                BctxError.Db { message } => { std.sys.Stdio.eprintln("bctx db error: $message"); 1u8 },
+                BctxError.BadInput { message } => { std.sys.Stdio.eprintln("bctx error: $message"); 1u8 },
+                BctxError.NotFound { message } => { std.sys.Stdio.eprintln("bctx not found: $message"); 1u8 },
+                BctxError.Git { message } => { std.sys.Stdio.eprintln("bctx git error: $message"); 1u8 },
+                std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bctx io error: $path: $kind"); 1u8 },
+                _ => { std.sys.Stdio.eprintln("bctx db error"); 1u8 },
+            }
+        },
+        .Slice { file, symbol, lines, if_hash, root, json } => {
+            try {
+                let db_path = ensure_cache_db_path(root)?
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    let res = slice_file(root, file, symbol, lines, if_hash)?
+                    let out = if json {
+                        let enc = std.json.encode(res)
+                        "$enc\n"
+                    } else {
+                        format_slice_text(res)
+                    }
+                    write_stdout(out)?
+                }
+                0u8
+            } catch {
+                BctxError.Io { message } => { std.sys.Stdio.eprintln("bctx io error: $message"); 1u8 },
+                BctxError.Db { message } => { std.sys.Stdio.eprintln("bctx db error: $message"); 1u8 },
+                BctxError.BadInput { message } => { std.sys.Stdio.eprintln("bctx error: $message"); 1u8 },
+                BctxError.NotFound { message } => { std.sys.Stdio.eprintln("bctx not found: $message"); 1u8 },
+                BctxError.Git { message } => { std.sys.Stdio.eprintln("bctx git error: $message"); 1u8 },
+                std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bctx io error: $path: $kind"); 1u8 },
+                _ => { std.sys.Stdio.eprintln("bctx db error"); 1u8 },
+            }
+        },
+        .Explain { symbol, budget, root, json } => {
+            try {
+                let db_path = ensure_cache_db_path(root)?
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    let res = explain_symbol(root, symbol, budget)?
+                    let out = if json {
+                        let enc = std.json.encode(res)
+                        "$enc\n"
+                    } else {
+                        format_explain_text(res)
+                    }
+                    if out.ends_with("\n") {
+                        write_stdout(out)?
+                    } else {
+                        write_stdout("$out\n")?
+                    }
+                }
+                0u8
+            } catch {
+                BctxError.Io { message } => { std.sys.Stdio.eprintln("bctx io error: $message"); 1u8 },
+                BctxError.Db { message } => { std.sys.Stdio.eprintln("bctx db error: $message"); 1u8 },
+                BctxError.BadInput { message } => { std.sys.Stdio.eprintln("bctx error: $message"); 1u8 },
+                BctxError.NotFound { message } => { std.sys.Stdio.eprintln("bctx not found: $message"); 1u8 },
+                BctxError.Git { message } => { std.sys.Stdio.eprintln("bctx git error: $message"); 1u8 },
+                std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bctx io error: $path: $kind"); 1u8 },
+                _ => { std.sys.Stdio.eprintln("bctx db error"); 1u8 },
+            }
+        },
+        .DiffPack { base, budget, root, json } => {
+            try {
+                let db_path = ensure_cache_db_path(root)?
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    let res = diff_pack(root, base, budget)?
+                    let out = if json {
+                        format_diff_json(mut res)
+                    } else {
+                        format_diff_text(res)
+                    }
+                    if out.ends_with("\n") {
+                        write_stdout(out)?
+                    } else {
+                        write_stdout("$out\n")?
+                    }
+                }
+                0u8
+            } catch {
+                BctxError.Io { message } => { std.sys.Stdio.eprintln("bctx io error: $message"); 1u8 },
+                BctxError.Db { message } => { std.sys.Stdio.eprintln("bctx db error: $message"); 1u8 },
+                BctxError.BadInput { message } => { std.sys.Stdio.eprintln("bctx error: $message"); 1u8 },
+                BctxError.NotFound { message } => { std.sys.Stdio.eprintln("bctx not found: $message"); 1u8 },
+                BctxError.Git { message } => { std.sys.Stdio.eprintln("bctx git error: $message"); 1u8 },
+                std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bctx io error: $path: $kind"); 1u8 },
+                _ => { std.sys.Stdio.eprintln("bctx db error"); 1u8 },
+            }
+        },
+        .List { dir, json } => {
+            try {
+                let db_path = ensure_cache_db_path(dir)?
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    let res = list_files(dir)?
+                    let out = if json {
+                        let enc = std.json.encode(res)
+                        "$enc\n"
+                    } else {
+                        format_list_text(res)
+                    }
+                    write_stdout(out)?
+                }
+                0u8
+            } catch {
+                BctxError.Io { message } => { std.sys.Stdio.eprintln("bctx io error: $message"); 1u8 },
+                BctxError.Db { message } => { std.sys.Stdio.eprintln("bctx db error: $message"); 1u8 },
+                BctxError.BadInput { message } => { std.sys.Stdio.eprintln("bctx error: $message"); 1u8 },
+                BctxError.NotFound { message } => { std.sys.Stdio.eprintln("bctx not found: $message"); 1u8 },
+                BctxError.Git { message } => { std.sys.Stdio.eprintln("bctx git error: $message"); 1u8 },
+                std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bctx io error: $path: $kind"); 1u8 },
+                _ => { std.sys.Stdio.eprintln("bctx db error"); 1u8 },
+            }
+        },
+        .Mcp { root } => {
+            try {
+                let db_path = ensure_cache_db_path(root)?
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    run_mcp_stdio(root)?
+                }
+                0u8
+            } catch {
+                BctxError.Io { message } => { std.sys.Stdio.eprintln("bctx mcp io error: $message"); 1u8 },
+                BctxError.Db { message } => { std.sys.Stdio.eprintln("bctx mcp db error: $message"); 1u8 },
+                BctxError.BadInput { message } => { std.sys.Stdio.eprintln("bctx mcp error: $message"); 1u8 },
+                BctxError.NotFound { message } => { std.sys.Stdio.eprintln("bctx mcp not found: $message"); 1u8 },
+                BctxError.Git { message } => { std.sys.Stdio.eprintln("bctx mcp git error: $message"); 1u8 },
+                std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bctx mcp io error: $path: $kind"); 1u8 },
+                _ => { std.sys.Stdio.eprintln("bctx mcp db error"); 1u8 },
+            }
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let cmd = cli.parse_versioned<Cli>("bctx", "0.1.0", std.os.args())?
+            dispatch(cmd)
+        } catch {
+            u => cli.report(u),
+        }
+    }
+}

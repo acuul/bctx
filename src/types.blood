@@ -1,0 +1,346 @@
+namespace bctx
+
+/// Error reported by `bctx` operations.
+@derive(std.Eq, std.Show)
+pub enum BctxError {
+    Io { message: str },
+    Db { message: str },
+    BadInput { message: str },
+    NotFound { message: str },
+    Git { message: str },
+}
+
+/// Extracted symbol or config entry.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Symbol {
+    pub path: str,
+    pub name: str,
+    pub kind: str,
+    pub line_start: u64,
+    pub line_end: u64,
+    pub signature: str,
+    pub parent: str,
+}
+
+/// Extracted reference / call site inside a file.
+@derive(std.Eq, std.Show)
+pub struct RefSite {
+    pub path: str,
+    pub name: str,
+    pub line: u64,
+}
+
+/// Extracted import / neighbor reference inside a file.
+@derive(std.Eq, std.Show)
+pub struct ImportEdge {
+    pub path: str,
+    pub target: str,
+    pub line: u64,
+}
+
+/// Result of extracting symbols, references, and imports from one file.
+pub struct ExtractResult {
+    pub symbols: Vec<Symbol>,
+    pub refs: Vec<RefSite>,
+    pub imports: Vec<ImportEdge>,
+}
+
+/// File entry discovered by the `.gitignore`-aware walker.
+@derive(std.Eq, std.Show)
+pub struct WalkFile {
+    pub rel_path: str,
+    pub abs_path: str,
+    pub lang: str,
+    pub size: u64,
+    pub mtime_ns: i64,
+}
+
+/// Summary row for `bctx list`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct FileListItem {
+    pub path: str,
+    pub lang: str,
+    pub symbols: u64,
+}
+
+/// Output payload for `bctx list`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListOutput {
+    pub root: str,
+    pub total_files: u64,
+    pub total_symbols: u64,
+    pub files: Vec<FileListItem>,
+}
+
+/// Full-body target entry (Tier A) in `bctx pack`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PackBodyItem {
+    pub path: str,
+    pub name: str,
+    pub kind: str,
+    pub line_start: u64,
+    pub line_end: u64,
+    pub body: str,
+}
+
+/// 1-line neighbor / caller signature (Tier B) in `bctx pack`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PackNeighborItem {
+    pub path: str,
+    pub line: u64,
+    pub role: str,
+    pub signature: str,
+}
+
+/// Bare pointer (Tier C) in `bctx pack`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PackPointerItem {
+    pub path: str,
+    pub line: u64,
+    pub name: str,
+}
+
+/// Output payload for `bctx pack`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PackOutput {
+    pub query: str,
+    pub budget: u64,
+    pub estimated_tokens: u64,
+    pub truncated: bool,
+    pub targets: Vec<PackBodyItem>,
+    pub neighbors: Vec<PackNeighborItem>,
+    pub pointers: Vec<PackPointerItem>,
+}
+
+/// Output payload for `bctx slice`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SliceOutput {
+    pub path: str,
+    pub hash: str,
+    pub unchanged: bool,
+    pub line_start: u64,
+    pub line_end: u64,
+    pub content: str,
+}
+
+/// Call site item in `bctx explain`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CallSite {
+    pub path: str,
+    pub line: u64,
+    pub snippet: str,
+}
+
+/// Output payload for `bctx explain`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ExplainOutput {
+    pub symbol: str,
+    pub budget: u64,
+    pub estimated_tokens: u64,
+    pub truncated: bool,
+    pub definitions: Vec<PackBodyItem>,
+    pub callers: Vec<CallSite>,
+}
+
+/// Modified symbol item in `bctx diff-pack`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DiffSymbolItem {
+    pub path: str,
+    pub name: str,
+    pub kind: str,
+    pub line_start: u64,
+    pub line_end: u64,
+    pub signature: str,
+}
+
+/// Output payload for `bctx diff-pack`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DiffOutput {
+    pub base: str,
+    pub budget: u64,
+    pub estimated_tokens: u64,
+    pub truncated: bool,
+    pub files: Vec<str>,
+    pub symbols: Vec<DiffSymbolItem>,
+    pub callers: Vec<PackNeighborItem>,
+    pub tests: Vec<str>,
+}
+
+/// Deterministic token estimator: `ceil(chars / 4)` using UTF-8 byte length as a safe upper bound.
+/// For ASCII text, byte length equals char count; for multibyte UTF-8, byte length >= char count,
+/// guaranteeing `ceil(chars / 4) <= ceil(bytes / 4)`.
+pub fn estimate_tokens_bytes(nbytes: u64) -> u64 {
+    if nbytes == 0u64 {
+        0u64
+    } else {
+        (nbytes + 3u64) / 4u64
+    }
+}
+
+/// Deterministic token estimator for a UTF-8 string (`ceil(len / 4)`).
+pub fn estimate_tokens(s: str) -> u64 {
+    estimate_tokens_bytes(s.len())
+}
+
+/// Deterministic char-count token estimator: exact `ceil(unicode_chars / 4)`.
+pub fn estimate_tokens_chars(s: str) -> u64 {
+    let count: u64 = 0u64
+    for _c in s.chars() {
+        count += 1u64
+    }
+    estimate_tokens_bytes(count)
+}
+
+/// Clamps `s` on a valid UTF-8 character boundary so its byte length is at most `max_bytes`.
+pub fn clamp_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        s.clone()
+    } else {
+        let cut = s.floor_char_boundary(max_bytes)
+        s[0u64..cut].clone()
+    }
+}
+
+/// Maps a file extension or basename to a canonical language tag.
+pub fn detect_lang(rel_path: str) -> str {
+    let base = path_basename(rel_path)
+    let lower = to_ascii_lower(base)
+    if lower.ends_with(".py") { return "python" }
+    if lower.ends_with(".ts") || lower.ends_with(".tsx") || lower.ends_with(".mts") || lower.ends_with(".cts") { return "ts" }
+    if lower.ends_with(".js") || lower.ends_with(".jsx") || lower.ends_with(".mjs") || lower.ends_with(".cjs") { return "js" }
+    if lower.ends_with(".java") { return "java" }
+    if lower.ends_with(".lua") { return "lua" }
+    if lower.ends_with(".blood") { return "blood" }
+    if lower.ends_with(".zig") { return "zig" }
+    if lower.ends_with(".sql") { return "sql" }
+    if lower.ends_with(".json") { return "json" }
+    if lower.ends_with(".toml") { return "toml" }
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") { return "yaml" }
+    if lower.ends_with(".md") || lower.ends_with(".markdown") { return "markdown" }
+    "text"
+}
+
+/// Returns true if the language tag is a source code language (vs config/doc/text).
+pub fn is_code_lang(lang: str) -> bool {
+    lang == "python" || lang == "ts" || lang == "js" || lang == "java" || lang == "lua" || lang == "blood" || lang == "zig"
+}
+
+/// Returns true if the relative path looks like a test file.
+pub fn is_test_path(rel_path: str) -> bool {
+    let lower = to_ascii_lower(rel_path)
+    if lower.contains("_tests.") || lower.contains("_test.") || lower.contains(".test.") || lower.contains(".spec.") {
+        return true
+    }
+    let base = path_basename(lower)
+    if base.starts_with("test_") || base.starts_with("tests.") || base.starts_with("spec.") {
+        return true
+    }
+    if lower.starts_with("tests/") || lower.contains("/tests/") || lower.starts_with("test/") || lower.contains("/test/") {
+        return true
+    }
+    false
+}
+
+/// Returns the filename component of a slash-separated path.
+pub fn path_basename(p: str) -> str {
+    let i = p.len()
+    while i > 0u64 {
+        let idx = i - 1u64
+        let b = p.byte(idx)
+        if b == '/' || b == '\\' {
+            return p[i..p.len()].clone()
+        }
+        i = idx
+    }
+    p.clone()
+}
+
+/// Returns an ASCII-lowercased copy of `s` (preserving non-ASCII UTF-8 bytes unchanged).
+pub fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+/// Normalizes backslashes to forward slashes and strips leading `./`.
+pub fn normalize_rel(p: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(p.len())
+    for i in 0u64..p.len() {
+        let b = p.byte(i)
+        if b == '\\' {
+            out.push_byte('/')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let s = out.to_str() catch { _ => p.clone() }
+    let t = s
+    while t.starts_with("./") {
+        t = t[2u64..t.len()].clone()
+    }
+    while t.ends_with("/") && t.len() > 1u64 {
+        t = t[0u64..(t.len() - 1u64)].clone()
+    }
+    t
+}
+
+/// Joins `base` and `child` with a single `/`.
+pub fn join_slash(base: str, child: str) -> str {
+    if base.is_empty() || base == "." {
+        normalize_rel(child)
+    } else if child.is_empty() {
+        base.clone()
+    } else if base.ends_with("/") {
+        let out = base.clone()
+        out.push(child)
+        out
+    } else {
+        let out = base.clone()
+        out.push("/")
+        out.push(child)
+        out
+    }
+}
+
+/// Rejects path traversal segments escaping the project root.
+pub fn is_safe_rel_path(rel: str) -> bool {
+    if rel.is_empty() { return false }
+    if rel.starts_with("/") { return false }
+    if rel.contains("\0") { return false }
+    let parts = rel.split("/")
+    for p in parts {
+        if p == ".." { return false }
+    }
+    true
+}
+
+/// Returns true if the line contains a byte-exact case-insensitive ASCII check.
+pub fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Returns true if the byte is ASCII whitespace (space or tab).
+pub fn is_hspace(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+/// Converts a `u64` to a decimal string.
+pub fn u64_str(n: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, n)
+    s
+}
+
+/// Converts a `i64` to a decimal string.
+pub fn i64_str(n: i64) -> str {
+    let s = ""
+    std.text.push_i64(mut s, n)
+    s
+}

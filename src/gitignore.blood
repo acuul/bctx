@@ -1,0 +1,342 @@
+namespace bctx
+
+/// One parsed rule from a `.gitignore` file.
+pub struct IgnoreRule {
+    pub base_dir: str,
+    pub pattern: str,
+    pub negated: bool,
+    pub dir_only: bool,
+    pub anchored: bool,
+    pub basename_only: bool,
+}
+
+/// Returns true for directories that should never be descended into.
+pub fn is_default_ignored_dir(name: str) -> bool {
+    name == ".git"
+        || name == ".bctx"
+        || name == "node_modules"
+        || name == ".venv"
+        || name == "venv"
+        || name == "__pycache__"
+        || name == "target"
+        || name == ".blood"
+        || name == "zig-cache"
+        || name == "zig-pkg"
+        || name == ".zig-cache"
+        || name == "dist"
+        || name == ".next"
+        || name == ".cargo"
+}
+
+/// Returns true for sensitive credential/secret files that must never be indexed or read.
+pub fn is_sensitive_file(rel_path: str) -> bool {
+    let base = to_ascii_lower(path_basename(rel_path))
+    if base == ".env.example" || base == ".env.sample" || base == ".env.template" {
+        return false
+    }
+    if base == ".env" || base.starts_with(".env.") { return true }
+    if base.ends_with(".pem") || base.ends_with(".key") || base.ends_with(".p12") || base.ends_with(".pfx") {
+        return true
+    }
+    if base == "id_rsa" || base == "id_ed25519" || base == "id_ecdsa" || base == "id_dsa" {
+        return true
+    }
+    if base == "credentials.json" || base == ".netrc" || base == ".npmrc" || base == ".pypirc" {
+        return true
+    }
+    if base.starts_with("secrets.") && (base.ends_with(".json") || base.ends_with(".yaml") || base.ends_with(".yml") || base.ends_with(".toml")) {
+        return true
+    }
+    false
+}
+
+/// Returns true for known binary file extensions.
+pub fn is_binary_extension(rel_path: str) -> bool {
+    let lower = to_ascii_lower(rel_path)
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".bmp")
+        || lower.ends_with(".ico")
+        || lower.ends_with(".pdf")
+        || lower.ends_with(".zip")
+        || lower.ends_with(".tar")
+        || lower.ends_with(".gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".bz2")
+        || lower.ends_with(".xz")
+        || lower.ends_with(".zst")
+        || lower.ends_with(".wasm")
+        || lower.ends_with(".o")
+        || lower.ends_with(".a")
+        || lower.ends_with(".so")
+        || lower.ends_with(".dylib")
+        || lower.ends_with(".dll")
+        || lower.ends_with(".exe")
+        || lower.ends_with(".bin")
+        || lower.ends_with(".db")
+        || lower.ends_with(".sqlite")
+        || lower.ends_with(".sqlite3")
+        || lower.ends_with(".ttf")
+        || lower.ends_with(".otf")
+        || lower.ends_with(".woff")
+        || lower.ends_with(".woff2")
+        || lower.ends_with(".mp3")
+        || lower.ends_with(".mp4")
+        || lower.ends_with(".mov")
+        || lower.ends_with(".wav")
+        || lower.ends_with(".flac")
+        || lower.ends_with(".class")
+        || lower.ends_with(".jar")
+        || lower.ends_with(".pyc")
+        || lower.ends_with(".lockb")
+}
+
+/// Returns true if raw bytes appear to be binary (contain a NUL byte in the first 4096 bytes).
+pub fn is_binary_bytes(bytes: [u8]) -> bool {
+    let limit = if bytes.len() < 4096u64 { bytes.len() } else { 4096u64 }
+    for i in 0u64..limit {
+        if bytes[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses `.gitignore` file contents relative to `base_dir`.
+pub fn parse_gitignore(base_dir: str, content: str) -> Vec<IgnoreRule> {
+    let rules: Vec<IgnoreRule> = []
+    let lines = content.lines()
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let negated = false
+        let pat = line
+        if pat.starts_with("!") {
+            negated = true
+            pat = pat[1u64..pat.len()].clone()
+        }
+        if pat.starts_with("\\#") || pat.starts_with("\\!") {
+            pat = pat[1u64..pat.len()].clone()
+        }
+        if pat.is_empty() {
+            continue
+        }
+        let dir_only = false
+        if pat.ends_with("/") {
+            dir_only = true
+            pat = pat[0u64..(pat.len() - 1u64)].clone()
+        }
+        if pat.is_empty() {
+            continue
+        }
+        let anchored = false
+        if pat.starts_with("/") {
+            anchored = true
+            pat = pat[1u64..pat.len()].clone()
+        }
+        let has_slash = pat.contains("/")
+        if has_slash {
+            anchored = true
+        }
+        rules.push(IgnoreRule {
+            base_dir: normalize_rel(base_dir),
+            pattern: pat,
+            negated,
+            dir_only,
+            anchored,
+            basename_only: !anchored && !has_slash,
+        })
+    }
+    rules
+}
+
+/// Matches a glob pattern against text (`*` does not cross `/`, `**` crosses `/`, `?` matches one non-`/` byte).
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_pi: u64 = std.u64.MAX
+    let star_ti: u64 = 0u64
+    let star_cross: bool = false
+    let plen = pattern.len()
+    let tlen = text.len()
+    while ti < tlen {
+        if pi < plen {
+            let pb = pattern.byte(pi)
+            if pb == '*' {
+                if (pi + 1u64) < plen && pattern.byte(pi + 1u64) == '*' {
+                    // `**` matches across `/`
+                    let next_p = pi + 2u64
+                    if next_p < plen && pattern.byte(next_p) == '/' {
+                        next_p = next_p + 1u64
+                    }
+                    star_pi = next_p
+                    star_ti = ti
+                    star_cross = true
+                    pi = next_p
+                    continue
+                }
+                star_pi = pi + 1u64
+                star_ti = ti
+                star_cross = false
+                pi = pi + 1u64
+                continue
+            }
+            let tb = text.byte(ti)
+            if (pb == '?' && tb != '/') || pb == tb {
+                pi = pi + 1u64
+                ti = ti + 1u64
+                continue
+            }
+        }
+        if star_pi != std.u64.MAX {
+            if !star_cross && text.byte(star_ti) == '/' {
+                return false
+            }
+            star_ti = star_ti + 1u64
+            ti = star_ti
+            pi = star_pi
+            continue
+        }
+        return false
+    }
+    while pi < plen && pattern.byte(pi) == '*' {
+        pi = pi + 1u64
+    }
+    pi == plen
+}
+
+priv fn rule_matches(rule: IgnoreRule, rel_path: str, is_dir: bool) -> bool {
+    if rule.dir_only && !is_dir {
+        return false
+    }
+    let rel = rel_path.clone()
+    if !rule.base_dir.is_empty() && rule.base_dir != "." {
+        let prefix = rule.base_dir.clone()
+        prefix.push("/")
+        if !rel_path.starts_with(prefix) {
+            return false
+        }
+        rel = rel_path[prefix.len()..rel_path.len()].clone()
+    }
+    if rule.basename_only {
+        let base = path_basename(rel)
+        glob_match(rule.pattern, base)
+    } else {
+        let pat = rule.pattern
+        if pat.starts_with("**/") {
+            let sub = pat[3u64..pat.len()].clone()
+            if glob_match(sub, rel) || glob_match(pat, rel) {
+                return true
+            }
+            let base = path_basename(rel)
+            if !sub.contains("/") && glob_match(sub, base) {
+                return true
+            }
+            false
+        } else {
+            glob_match(pat, rel)
+        }
+    }
+}
+
+/// Evaluates all collected `.gitignore` rules against `rel_path`.
+pub fn is_ignored(rules: [IgnoreRule], rel_path: str, is_dir: bool) -> bool {
+    let ignored = false
+    for r in rules {
+        if rule_matches(r, rel_path, is_dir) {
+            ignored = !r.negated
+        }
+    }
+    ignored
+}
+
+priv fn walk_recursive(
+    root: str,
+    rel_dir: str,
+    rules: Vec<IgnoreRule>,
+    mut out: Vec<WalkFile>,
+) needs { std.sys.Fs } {
+    let abs_dir = if rel_dir.is_empty() { root.clone() } else { join_slash(root, rel_dir) }
+    // Load local .gitignore if present
+    let local_rules = rules.clone()
+    let gi_path = join_slash(abs_dir, ".gitignore")
+    let gi_opt: Option<str> = try {
+        let text = std.sys.Fs.read_text(gi_path)?
+        Option.Some(text)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    if gi_opt is .Some(gi_text) {
+        let added = parse_gitignore(rel_dir, gi_text)
+        for r in move added {
+            local_rules.push(move r)
+        }
+    }
+
+    let entries = try {
+        std.sys.Fs.list(abs_dir)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+
+    for entry in entries {
+        let name = entry.name
+        if name.is_empty() || name == "." || name == ".." {
+            continue
+        }
+        let rel = if rel_dir.is_empty() { name.clone() } else { join_slash(rel_dir, name) }
+        let abs = join_slash(abs_dir, name)
+        if entry.kind is .Symlink {
+            continue
+        }
+        if entry.kind is .Dir {
+            if is_default_ignored_dir(name) {
+                continue
+            }
+            if is_ignored(local_rules.view_of(), rel, true) {
+                continue
+            }
+            walk_recursive(root, rel, local_rules.clone(), mut out)
+            continue
+        }
+        if !(entry.kind is .File) {
+            continue
+        }
+        if is_sensitive_file(rel) || is_binary_extension(rel) {
+            continue
+        }
+        if is_ignored(local_rules.view_of(), rel, false) {
+            continue
+        }
+        let st_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.lstat(abs)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let (size, mtime_ns) = match st_opt {
+            .Some(st) => (st.len, st.modified.ns),
+            .None => (0u64, 0i64),
+        }
+        out.push(WalkFile {
+            rel_path: rel,
+            abs_path: abs,
+            lang: detect_lang(name),
+            size,
+            mtime_ns,
+        })
+    }
+}
+
+/// Walks `root` on demand, respecting nested `.gitignore` files, default ignores, and secret exclusions.
+pub fn walk_dir(root: str) -> Vec<WalkFile> needs { std.sys.Fs } {
+    let out: Vec<WalkFile> = []
+    let rules: Vec<IgnoreRule> = []
+    walk_recursive(root, "", rules, mut out)
+    out
+}

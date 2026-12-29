@@ -1,0 +1,33 @@
+namespace bctx
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 {
+        '0' + n
+    } else {
+        'a' + (n - 10u8)
+    }
+}
+
+/// Computes a deterministic 16-character lowercase hex content hash using BLAKE3 (first 64 bits).
+pub fn content_hash(bytes: [u8]) -> str {
+    let digest = std.hash.blake3(bytes)
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..8u64 {
+        let b = digest[i]
+        out.push_byte(hex_nibble((b >> 4u8) & 0x0fu8))
+        out.push_byte(hex_nibble(b & 0x0fu8))
+    }
+    out.to_str() catch { _ => "0000000000000000" }
+}
+
+/// Computes the deterministic content hash of a UTF-8 string.
+pub fn content_hash_str(s: str) -> str {
+    content_hash(std.bytes.of_str(s).view_of())
+}
+
+/// Checks whether a caller-provided `--if-hash` matches `current`.
+pub fn hash_matches(current: str, requested: str) -> bool {
+    let a = to_ascii_lower(current.trim())
+    let b = to_ascii_lower(requested.trim())
+    !b.is_empty() && a == b
+}

@@ -1,0 +1,366 @@
+namespace bctx
+
+test "extracts python code symbols imports and refs" {
+    let src = """
+import os
+from pkg.sub import helper
+
+class Engine:
+    def start(self):
+        return helper(self)
+
+async def run_all(eng):
+    eng.start()
+"""
+    let r = extract_file("app.py", "python", src)
+    assert r.imports.len() == 2u64
+    assert r.symbols.len() == 3u64
+    assert r.symbols[0].name == "Engine"
+    assert r.symbols[0].kind == "class"
+    assert r.symbols[1].name == "start"
+    assert r.symbols[1].kind == "method"
+    assert r.symbols[1].parent == "Engine"
+    assert r.symbols[2].name == "run_all"
+    assert r.symbols[2].kind == "fn"
+    let found_call = false
+    for rf in r.refs {
+        if rf.name == "helper" {
+            found_call = true
+        }
+    }
+    assert found_call
+}
+
+test "extracts ts and js symbols ignoring braces in strings and comments" {
+    let src = """
+import { readConfig } from "./config";
+
+export interface Options {
+    label: string;
+}
+
+export function buildWidget(opts: Options): string {
+    const brace = "} not closing {";
+    // } also not closing
+    return readConfig(brace);
+}
+
+export const formatLabel = (x: string) => {
+    return x.trim();
+};
+
+export type WidgetId = string;
+"""
+    let r = extract_file("ui.ts", "ts", src)
+    assert r.imports.len() == 1u64
+    let found_iface = false
+    let found_fn = false
+    let found_arrow = false
+    let found_type = false
+    for s in r.symbols {
+        if s.name == "Options" && s.kind == "interface" { found_iface = true }
+        if s.name == "buildWidget" && s.kind == "fn" {
+            found_fn = true
+            assert s.line_end == 11u64
+        }
+        if s.name == "formatLabel" && s.kind == "fn" { found_arrow = true }
+        if s.name == "WidgetId" && s.kind == "type" { found_type = true }
+    }
+    assert found_iface
+    assert found_fn
+    assert found_arrow
+    assert found_type
+}
+
+test "extracts java lua and blood symbols" {
+    let java_src = """
+import java.util.List;
+public class Worker {
+    public void execute(int n) {
+        helper(n);
+    }
+}
+"""
+    let jr = extract_file("Worker.java", "java", java_src)
+    assert jr.imports.len() == 1u64
+    assert jr.symbols.len() == 2u64
+    assert jr.symbols[0].name == "Worker"
+    assert jr.symbols[1].name == "execute"
+
+    let lua_src = """
+local mod = require("core.mod")
+local function helper(x)
+    return x + 1
+end
+function M:dispatch(v)
+    return helper(v)
+end
+"""
+    let lr = extract_file("main.lua", "lua", lua_src)
+    assert lr.imports.len() == 1u64
+    assert lr.symbols.len() == 2u64
+    assert lr.symbols[0].name == "helper"
+    assert lr.symbols[1].name == "dispatch"
+
+    let blood_src = """
+namespace demo
+pub struct Config { pub port: u64 }
+pub service Store {
+    fn get(k: str) -> str;
+}
+pub fn boot(cfg: Config) {
+    let _ = helper(cfg.port)
+}
+"""
+    let br = extract_file("demo.blood", "blood", blood_src)
+    assert br.symbols.len() == 4u64
+    assert br.symbols[0].name == "Config"
+    assert br.symbols[1].name == "Store"
+    assert br.symbols[3].name == "boot"
+}
+
+test "extracts sql json toml yaml and markdown configs" {
+    let sql_src = """
+-- schema
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY,
+    email TEXT NOT NULL
+);
+ALTER TABLE users ADD COLUMN bio TEXT;
+CREATE VIEW active_users AS SELECT * FROM users;
+CREATE UNIQUE INDEX idx_users_email ON users(email);
+"""
+    let sr = extract_file("schema.sql", "sql", sql_src)
+    assert sr.symbols.len() == 4u64
+    assert sr.symbols[0].kind == "table"
+    assert sr.symbols[0].name == "users"
+    assert sr.symbols[1].kind == "alter_table"
+    assert sr.symbols[2].kind == "view"
+    assert sr.symbols[3].kind == "index"
+
+    let json_src = """
+{
+  "server": {
+    "host": "localhost",
+    "port": 8080
+  },
+  "broken": [
+"""
+    let jr = extract_file("app.json", "json", json_src)
+    let has_server = false
+    let has_port = false
+    for s in jr.symbols {
+        if s.name == "server" { has_server = true }
+        if s.name == "server.port" { has_port = true }
+    }
+    assert has_server
+    assert has_port
+
+    let toml_src = """
+title = "bctx"
+[database]
+path = ".bctx/index.db"
+"""
+    let tr = extract_file("config.toml", "toml", toml_src)
+    let has_title = false
+    let has_db_path = false
+    for s in tr.symbols {
+        if s.name == "title" { has_title = true }
+        if s.name == "database.path" { has_db_path = true }
+    }
+    assert has_title
+    assert has_db_path
+
+    let yaml_src = """
+service:
+  name: bctx
+  limits:
+    budget: 2500
+"""
+    let yr = extract_file("service.yaml", "yaml", yaml_src)
+    let has_budget = false
+    for s in yr.symbols {
+        if s.name == "service.limits.budget" { has_budget = true }
+    }
+    assert has_budget
+
+    let md_src = """
+# Architecture
+Intro text
+```sh
+# not a heading
+```
+## Storage
+Details
+"""
+    let mr = extract_file("README.md", "markdown", md_src)
+    assert mr.symbols.len() == 2u64
+    assert mr.symbols[0].name == "Architecture"
+    assert mr.symbols[1].name == "Storage"
+}
+
+test "in-memory MemFs and sql.sqlite.Memory end-to-end" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.make_dir_all("/repo/tests")?
+        std.sys.write_text("/repo/.gitignore", "*.log\nignored_dir/\n")?
+        std.sys.write_text("/repo/.env", "SECRET=nope\n")?
+        std.sys.write_text("/repo/debug.log", "ignored\n")?
+        std.sys.write_text("/repo/src/core.py", "def compute_score(x):\n    return x * 2\n")?
+        std.sys.write_text("/repo/src/app.py", "from core import compute_score\ndef main():\n    return compute_score(21)\n")?
+        std.sys.write_text("/repo/tests/test_core.py", "def test_score():\n    assert compute_score(2) == 4\n")?
+        std.sys.write_text("/repo/schema.sql", "CREATE TABLE items (id INT);\n")?
+        std.sys.write_text("/repo/README.md", "# Demo\nHello\n")?
+
+        let lst = list_files("/repo")?
+        // Includes .gitignore, README.md, schema.sql, src/app.py, src/core.py, tests/test_core.py; excludes .env and debug.log.
+        assert lst.total_files == 6u64
+        for f in lst.files {
+            assert f.path != ".env"
+            assert f.path != "debug.log"
+        }
+
+        // Second sync should be all cache hits (size+mtime match)
+        let stats2 = sync_index("/repo")?
+        assert stats2.reindexed_files == 0u64
+
+        // Pack query respects budget and includes target + neighbor
+        let pack = pack_context("/repo", "compute_score", 200u64)?
+        assert pack.targets.len() >= 1u64
+        let pack_txt = format_pack_text(pack)
+        assert estimate_tokens(pack_txt) <= 200u64
+        assert pack_txt.contains("compute_score")
+
+        // Explain returns def + caller
+        let exp = explain_symbol("/repo", "compute_score", 400u64)?
+        assert exp.definitions.len() == 1u64
+        assert exp.callers.len() >= 1u64
+
+        // Diff-pack returns modified symbol, caller, and matching test file
+        let diff_txt = """
+diff --git a/src/core.py b/src/core.py
+--- a/src/core.py
++++ b/src/core.py
+@@ -2,1 +2,1 @@
+-    return x * 1
++    return x * 2
+"""
+        let dp = diff_pack_from_text("/repo", "HEAD", diff_txt, 300u64)?
+        assert dp.symbols.len() == 1u64
+        assert dp.symbols[0].name == "compute_score"
+        assert dp.callers.len() >= 1u64
+        assert dp.tests.len() >= 1u64
+        assert estimate_tokens(format_diff_text(dp)) <= 300u64
+
+        // Slice + if_hash round-trip
+        let sl1 = slice_file("/repo", "src/core.py", .Some("compute_score"), .None, .None)?
+        assert !sl1.unchanged
+        assert sl1.content.contains("def compute_score")
+        let sl2 = slice_file("/repo", "src/core.py", .None, .Some("1:2"), .Some(sl1.hash.clone()))?
+        assert sl2.unchanged
+        assert format_slice_text(sl2).trim() == "UNCHANGED ${sl1.hash}"
+
+        // MCP exposes strictly pack and slice
+        let list_resp = mcp_handle_line("/repo", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+        let .Some(body) = list_resp else { assert false; return }
+        assert body.contains("\"name\":\"pack\"")
+        assert body.contains("\"name\":\"slice\"")
+        assert !body.contains("edit")
+    }
+}
+
+test "property: pack and diff-pack never exceed budget on arbitrary nested inputs" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("/p")?
+        let budget = 20u64 + t.pick(220u64)
+        let depth = 1u64 + t.pick(12u64)
+        let body = std.bytes.Bytes.new()
+        for d in 0u64..depth {
+            body.push_str("{\"k")
+            body.push_u64(d)
+            body.push_str("\": {\n")
+        }
+        body.push_str("\"target_fn\": \"")
+        let payload_len = t.pick(900u64)
+        for i in 0u64..payload_len {
+            let ch = ('a' + (t.pick(26u64).to_u8()))
+            body.push_byte(ch)
+            if (i % 40u64) == 39u64 {
+                body.push_byte('\n')
+            }
+        }
+        // Intentionally leave braces unclosed sometimes (malformed JSON)
+        if t.pick(2u64) == 0u64 {
+            body.push_str("\"}}}}")
+        }
+        std.sys.write_text("/p/weird.json", body.to_str()?)?
+
+        let py = std.bytes.Bytes.new()
+        let n_fns = 1u64 + t.pick(8u64)
+        for f in 0u64..n_fns {
+            py.push_str("def target_fn_")
+            py.push_u64(f)
+            py.push_str("(x):\n")
+            let lines_n = 1u64 + t.pick(30u64)
+            for l in 0u64..lines_n {
+                py.push_str("    y = target_fn_0(")
+                py.push_u64(l)
+                py.push_str(") # padding_text_here_1234567890\n")
+            }
+        }
+        std.sys.write_text("/p/code.py", py.to_str()?)?
+
+        let po = pack_context("/p", "target_fn", budget)?
+        let txt = format_pack_text(po.clone())
+        assert estimate_tokens(txt) <= budget
+        assert estimate_tokens_chars(txt) <= budget
+        let j = format_pack_json(mut po)
+        assert estimate_tokens(j) <= budget
+
+        let diff_txt = "diff --git a/code.py b/code.py\n--- a/code.py\n+++ b/code.py\n@@ -1,50 +1,50 @@\n+def target_fn_0(x):\n"
+        let dp = diff_pack_from_text("/p", "HEAD", diff_txt, budget)?
+        let dtxt = format_diff_text(dp.clone())
+        assert estimate_tokens(dtxt) <= budget
+        assert estimate_tokens_chars(dtxt) <= budget
+        let dj = format_diff_json(mut dp)
+        assert estimate_tokens(dj) <= budget
+    }
+}
+
+test "property: slice if_hash returns UNCHANGED on match and updates on any 1-byte edit" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("/h")?
+        let base = "def alpha(x):\n    return x + 1234567890\n"
+        let path = "/h/mod.py"
+        std.sys.write_text(path, base)?
+
+        let s1 = slice_file("/h", "mod.py", .None, .Some("1:2"), .None)?
+        let s2 = slice_file("/h", "mod.py", .None, .Some("1:2"), .Some(s1.hash.clone()))?
+        assert s2.unchanged
+        assert format_slice_text(s2) == "UNCHANGED ${s1.hash}\n"
+
+        // Flip exactly 1 byte at a Tape-selected position to a different printable ASCII char.
+        let pos = t.pick(base.len())
+        let orig = base.byte(pos)
+        let delta = 1u8 + t.pick(25u64).to_u8()
+        let next_b = if orig >= 'a' && orig <= 'z' {
+            'a' + (((orig - 'a') + delta) % 26u8)
+        } else {
+            if orig == 'X' { 'Y' } else { 'X' }
+        }
+        let mutated = std.bytes.Bytes.new()
+        for i in 0u64..base.len() {
+            if i == pos {
+                mutated.push_byte(next_b)
+            } else {
+                mutated.push_byte(base.byte(i))
+            }
+        }
+        std.sys.write_text(path, mutated.to_str()?)?
+
+        let s3 = slice_file("/h", "mod.py", .None, .Some("1:2"), .Some(s1.hash.clone()))?
+        assert !s3.unchanged
+        assert s3.hash != s1.hash
+        assert s3.content != s1.content
+    }
+}

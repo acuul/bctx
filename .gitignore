@@ -1,0 +1,8 @@
+.bctx/
+.blood/
+bctx
+target/
+*.db
+*.db-wal
+*.db-shm
+/tmp/

@@ -1,0 +1,879 @@
+namespace bctx
+
+/// Splits a query string into lowercase alphanumeric/underscore terms.
+pub fn tokenize_query(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lower = to_ascii_lower(query)
+    let len = lower.len()
+    let i: u64 = 0u64
+    while i < len {
+        while i < len && !is_ident_byte(lower.byte(i)) {
+            i += 1u64
+        }
+        let start = i
+        while i < len && is_ident_byte(lower.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            let tok = lower[start..i].clone()
+            if tok.len() >= 2u64 || out.is_empty() {
+                out.push(tok)
+            }
+        }
+    }
+    out
+}
+
+priv struct RankedSym {
+    score: i64,
+    sym: CachedSymbol,
+}
+
+/// Scores a symbol against query terms (higher is better).
+priv fn score_symbol(sym: CachedSymbol, terms: [str], full_lower: str, wants_tests: bool) -> i64 {
+    let name_l = to_ascii_lower(sym.name)
+    let sig_l = to_ascii_lower(sym.signature)
+    let path_l = to_ascii_lower(sym.path)
+    let score: i64 = 0i64
+
+    if !full_lower.is_empty() && name_l == full_lower {
+        score += 120i64
+    } else if !full_lower.is_empty() && name_l.starts_with(full_lower) {
+        score += 70i64
+    } else if !full_lower.is_empty() && name_l.contains(full_lower) {
+        score += 40i64
+    }
+
+    for t in terms {
+        if name_l == t {
+            score += 60i64
+        } else if name_l.starts_with(t) {
+            score += 32i64
+        } else if name_l.contains(t) {
+            score += 18i64
+        } else if sig_l.contains(t) {
+            score += 10i64
+        } else if path_l.contains(t) {
+            score += 8i64
+        }
+    }
+
+    if score == 0i64 {
+        return 0i64
+    }
+
+    // Kind boost: prefer executable symbols and schemas over minor keys
+    if sym.kind == "fn" || sym.kind == "method" || sym.kind == "table" || sym.kind == "view" {
+        score += 12i64
+    } else if sym.kind == "class" || sym.kind == "struct" || sym.kind == "enum" || sym.kind == "interface" || sym.kind == "trait" || sym.kind == "service" {
+        score += 10i64
+    } else if sym.kind == "index" || sym.kind == "alter_table" || sym.kind == "heading" {
+        score += 6i64
+    }
+
+    // Production files rank above test files unless query mentions tests
+    if is_test_path(sym.path) && !wants_tests {
+        score -= 15i64
+    }
+    if score < 1i64 { 1i64 } else { score }
+}
+
+/// Reads 1-indexed inclusive line slice `[line_start..=line_end]` from text.
+pub fn slice_lines_from_text(text: str, line_start: u64, line_end: u64) -> (u64, u64, str) {
+    let lines = text.lines()
+    let total = lines.len()
+    if total == 0u64 {
+        return (1u64, 1u64, "")
+    }
+    let s = if line_start == 0u64 { 1u64 } else { line_start }
+    let e = if line_end == 0u64 || line_end > total { total } else { line_end }
+    if s > total {
+        return (total, total, "")
+    }
+    if e < s {
+        e = s
+    }
+    let out = std.bytes.Bytes.new()
+    for i in (s - 1u64)..e {
+        out.push_str(lines[i])
+        if (i + 1u64) < e {
+            out.push_byte('\n')
+        }
+    }
+    let content = out.to_str() catch { _ => "" }
+    (s, e, content)
+}
+
+/// Reads a single line (1-indexed) from text, trimmed.
+priv fn get_line_trimmed(text: str, line_no: u64) -> str {
+    let lines = text.lines()
+    if line_no == 0u64 || line_no > lines.len() {
+        ""
+    } else {
+        lines[line_no - 1u64].trim()
+    }
+}
+
+/// Safely loads a file under `root` given a relative path, rejecting traversal or secrets.
+priv fn read_repo_text(root: str, rel_path: str) -> str needs { std.sys.Fs } fails { BctxError } {
+    let norm = normalize_rel(rel_path)
+    if !is_safe_rel_path(norm) {
+        fail BctxError.BadInput { message: "unsafe path: $rel_path" }
+    }
+    if is_sensitive_file(norm) {
+        fail BctxError.BadInput { message: "refusing to read sensitive file: $norm" }
+    }
+    let abs = join_slash(root, norm)
+    std.sys.Fs.read_text(abs) catch {
+        std.sys.IoError { path, kind } => fail BctxError.Io { message: "cannot read $path: $kind" },
+        std.Malformed { .. } => fail BctxError.BadInput { message: "invalid utf-8 in $norm" },
+    }
+}
+
+priv fn cached_read_repo_text(root: str, rel_path: str, mut cache: Map<str, str>) -> str needs { std.sys.Fs } {
+    if cache.get_view(rel_path) is .Some(t) {
+        return t.to_owned()
+    }
+    let loaded = read_repo_text(root, rel_path) catch { _ => "" }
+    cache.insert(rel_path.clone(), loaded.clone())
+    loaded
+}
+
+/// Parses `--lines start:end` into `(start, end)` (1-indexed inclusive).
+pub fn parse_line_range(spec: str) -> (u64, u64) fails { BctxError } {
+    let trimmed = spec.trim()
+    let colon = trimmed.find(":") catch { _ => std.u64.MAX }
+    if colon == std.u64.MAX {
+        let single = std.num.parse_u64(trimmed) catch {
+            _ => fail BctxError.BadInput { message: "invalid line range: $spec (expected start:end)" },
+        }
+        return (single, single)
+    }
+    let a_str = trimmed[0u64..colon].trim()
+    let b_str = trimmed[(colon + 1u64)..trimmed.len()].trim()
+    let a = if a_str.is_empty() {
+        1u64
+    } else {
+        std.num.parse_u64(a_str) catch {
+            _ => fail BctxError.BadInput { message: "invalid start line: $a_str" },
+        }
+    }
+    let b = if b_str.is_empty() {
+        0u64
+    } else {
+        std.num.parse_u64(b_str) catch {
+            _ => fail BctxError.BadInput { message: "invalid end line: $b_str" },
+        }
+    }
+    (a, b)
+}
+
+/// Implements `bctx list [dir]`.
+pub fn list_files(root: str) -> ListOutput needs { std.sys.Fs, sql.Db } fails { BctxError } {
+    let _ = sync_index(root)?
+    let rows = sql"SELECT path, lang, size, mtime_ns, content_hash, symbol_count FROM files ORDER BY path ASC"
+        .query_as<CachedFile>() catch { e => fail db_err(e) }
+    let files: Vec<FileListItem> = []
+    let total_symbols: u64 = 0u64
+    for r in move rows {
+        let sc = std.num.max(r.symbol_count, 0i64).to_u64()
+        total_symbols += sc
+        files.push(FileListItem { path: r.path, lang: r.lang, symbols: sc })
+    }
+    let total_files = files.len()
+    ListOutput {
+        root: root.clone(),
+        total_files,
+        total_symbols,
+        files,
+    }
+}
+
+/// Sorts ranked symbols by descending score, then path, then line_start.
+priv fn sort_ranked(mut items: Vec<RankedSym>) {
+    items.sort_by { a, b =>
+        if a.score > b.score {
+            Ordering.Less
+        } else if a.score < b.score {
+            Ordering.Greater
+        } else if a.sym.path < b.sym.path {
+            Ordering.Less
+        } else if a.sym.path > b.sym.path {
+            Ordering.Greater
+        } else if a.sym.line_start < b.sym.line_start {
+            Ordering.Less
+        } else if a.sym.line_start > b.sym.line_start {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+}
+
+/// Computes a conservative character budget from a token budget with safety margin.
+/// `chars_budget = max(0, budget * 4 - margin)`.
+pub fn char_budget_for_tokens(budget: u64, margin_chars: u64) -> u64 {
+    let raw = budget * 4u64
+    if raw <= margin_chars {
+        0u64
+    } else {
+        raw - margin_chars
+    }
+}
+
+/// Implements `bctx pack "<query>" [--budget <tokens>]`.
+/// Priority tiers: (a) full body of top target(s), (b) 1-line caller/neighbor signatures, (c) bare pointers.
+/// Never exceeds `budget` tokens (`ceil(bytes / 4) <= budget`).
+pub fn pack_context(root: str, query: str, budget: u64) -> PackOutput needs { std.sys.Fs, sql.Db } fails { BctxError } {
+    let _ = sync_index(root)?
+    let terms = tokenize_query(query)
+    let full_lower = to_ascii_lower(query.trim())
+    let wants_tests = full_lower.contains("test") || full_lower.contains("spec")
+
+    let all_syms = sql"SELECT path, name, kind, line_start, line_end, signature, parent FROM symbols"
+        .query_as<CachedSymbol>() catch { e => fail db_err(e) }
+
+    let ranked: Vec<RankedSym> = []
+    for s in move all_syms {
+        let sc = score_symbol(s, terms.view_of(), full_lower, wants_tests)
+        if sc > 0i64 {
+            ranked.push(RankedSym { score: sc, sym: move s })
+        }
+    }
+    sort_ranked(mut ranked)
+
+    // Reserve safety margin for header + formatting overhead so text stays under budget.
+    let max_chars = char_budget_for_tokens(budget, 48u64)
+    let used_chars: u64 = 0u64
+    let truncated = false
+
+    let targets: Vec<PackBodyItem> = []
+    let target_names: Set<str> = Set.new()
+    let target_paths: Set<str> = Set.new()
+    let file_cache: Map<str, str> = Map.new()
+
+    // Tier A: top 1-3 full symbol bodies (up to 60% of char budget).
+    let tier_a_cap = (max_chars * 6u64) / 10u64
+    let tier_a_limit: u64 = 3u64
+    let ti: u64 = 0u64
+    while ti < ranked.len() && targets.len() < tier_a_limit {
+        let sym = ranked[ti].sym
+        ti += 1u64
+        let text = cached_read_repo_text(root, sym.path, mut file_cache)
+        if text.is_empty() {
+            continue
+        }
+        let ls = std.num.max(sym.line_start, 1i64).to_u64()
+        let le = std.num.max(sym.line_end, sym.line_start).to_u64()
+        // Cap single symbol body so one huge function doesn't crowd out everything
+        let capped_le = if (le - ls) > 60u64 { ls + 60u64 } else { le }
+        let (as_l, ae_l, body) = slice_lines_from_text(text, ls, capped_le)
+        let entry_cost = sym.path.len() + sym.name.len() + sym.kind.len() + body.len() + 36u64
+        if used_chars + entry_cost > tier_a_cap && targets.len() > 0u64 {
+            truncated = true
+            break
+        }
+        let final_body = body.clone()
+        if used_chars + entry_cost > max_chars {
+            let room = if max_chars > used_chars + sym.path.len() + 40u64 {
+                max_chars - used_chars - sym.path.len() - 40u64
+            } else {
+                0u64
+            }
+            if room < 24u64 {
+                truncated = true
+                break
+            }
+            final_body = clamp_utf8(body, room)
+            truncated = true
+        }
+        used_chars += sym.path.len() + sym.name.len() + sym.kind.len() + final_body.len() + 36u64
+        target_names.insert(sym.name.clone())
+        target_paths.insert(sym.path.clone())
+        targets.push(PackBodyItem {
+            path: sym.path.clone(),
+            name: sym.name.clone(),
+            kind: sym.kind.clone(),
+            line_start: as_l,
+            line_end: ae_l,
+            body: final_body.clone(),
+        })
+    }
+
+    // Tier B: 1-line signatures of direct callers and imported neighbors (up to 85% of budget).
+    let neighbors: Vec<PackNeighborItem> = []
+    let seen_nb: Set<str> = Set.new()
+    let tier_b_cap = (max_chars * 85u64) / 100u64
+
+    // Direct callers of target symbols
+    for tn in target_names.items_view() {
+        if used_chars >= tier_b_cap || neighbors.len() >= 12u64 {
+            break
+        }
+        let refs = sql"SELECT path, name, line FROM refs WHERE name = $tn LIMIT 20"
+            .query_as<CachedRef>() catch { _ => [] }
+        for rf in refs {
+            let key = "${rf.path}:${rf.line}"
+            if seen_nb.contains(key) {
+                continue
+            }
+            let text = cached_read_repo_text(root, rf.path, mut file_cache)
+            let ln = std.num.max(rf.line, 1i64).to_u64()
+            let sig = clamp_utf8(get_line_trimmed(text, ln), 100u64)
+            if sig.is_empty() {
+                continue
+            }
+            let cost = rf.path.len() + sig.len() + 24u64
+            if used_chars + cost > tier_b_cap {
+                truncated = true
+                break
+            }
+            seen_nb.insert(key)
+            used_chars += cost
+            neighbors.push(PackNeighborItem {
+                path: rf.path.clone(),
+                line: ln,
+                role: "caller",
+                signature: sig,
+            })
+        }
+    }
+
+    // Imported neighbors of target files
+    for tp in target_paths.items_view() {
+        if used_chars >= tier_b_cap || neighbors.len() >= 16u64 {
+            break
+        }
+        let imps = sql"SELECT path, target, line FROM imports WHERE path = $tp LIMIT 12"
+            .query_as<CachedImport>() catch { _ => [] }
+        for im in imps {
+            let key = "${im.path}:${im.line}:imp"
+            if seen_nb.contains(key) {
+                continue
+            }
+            let sig = clamp_utf8("import ${im.target}", 100u64)
+            let cost = im.path.len() + sig.len() + 24u64
+            if used_chars + cost > tier_b_cap {
+                truncated = true
+                break
+            }
+            seen_nb.insert(key)
+            used_chars += cost
+            neighbors.push(PackNeighborItem {
+                path: im.path.clone(),
+                line: std.num.max(im.line, 1i64).to_u64(),
+                role: "import",
+                signature: sig,
+            })
+        }
+    }
+
+    // Tier C: bare `file:line` pointers for remaining matches.
+    let pointers: Vec<PackPointerItem> = []
+    let pi: u64 = ti
+    while pi < ranked.len() && pointers.len() < 40u64 {
+        let sym = ranked[pi].sym
+        pi += 1u64
+        let cost = sym.path.len() + sym.name.len() + 18u64
+        if used_chars + cost > max_chars {
+            truncated = true
+            break
+        }
+        used_chars += cost
+        pointers.push(PackPointerItem {
+            path: sym.path.clone(),
+            line: std.num.max(sym.line_start, 1i64).to_u64(),
+            name: sym.name.clone(),
+        })
+    }
+
+    if pi < ranked.len() {
+        truncated = true
+    }
+
+    let out = PackOutput {
+        query: query.clone(),
+        budget,
+        estimated_tokens: 0u64,
+        truncated,
+        targets,
+        neighbors,
+        pointers,
+    }
+    let rendered = format_pack_text(out)
+    out.estimated_tokens = estimate_tokens(rendered)
+    out
+}
+
+priv fn ignore_unused_dummy(_xs: [str]) {}
+
+/// Implements `bctx slice <file> [--symbol <name> | --lines <start:end>] [--if-hash <hash>]`.
+pub fn slice_file(
+    root: str,
+    file: str,
+    symbol: Option<str>,
+    lines: Option<str>,
+    if_hash: Option<str>,
+) -> SliceOutput needs { std.sys.Fs, sql.Db } fails { BctxError } {
+    let norm = normalize_rel(file)
+    // Support absolute path inside or matching file directly when root is "."
+    let read_path = if file.starts_with("/") {
+        file.clone()
+    } else {
+        if !is_safe_rel_path(norm) {
+            fail BctxError.BadInput { message: "unsafe path: $file" }
+        }
+        if is_sensitive_file(norm) {
+            fail BctxError.BadInput { message: "refusing to read sensitive file: $norm" }
+        }
+        join_slash(root, norm)
+    }
+    if is_sensitive_file(read_path) {
+        fail BctxError.BadInput { message: "refusing to read sensitive file: $file" }
+    }
+
+    let raw_bytes = std.sys.Fs.read_regular_bounded(read_path, 4_194_304u64) catch {
+        e => fail BctxError.Io { message: "cannot read $file: $e" },
+    }
+    let h = content_hash(raw_bytes.view_of())
+
+    if if_hash is .Some(expected) {
+        if hash_matches(h, expected) {
+            return SliceOutput {
+                path: norm,
+                hash: h,
+                unchanged: true,
+                line_start: 0u64,
+                line_end: 0u64,
+                content: "",
+            }
+        }
+    }
+
+    let text = raw_bytes.to_str() catch {
+        _ => fail BctxError.BadInput { message: "file is not valid UTF-8: $file" },
+    }
+
+    if symbol is .Some(sym_name) {
+        let lang = detect_lang(file)
+        let extracted = extract_file(norm, lang, text)
+        for s in extracted.symbols {
+            if s.name == sym_name {
+                let (ls, le, body) = slice_lines_from_text(text, s.line_start, s.line_end)
+                return SliceOutput {
+                    path: norm,
+                    hash: h,
+                    unchanged: false,
+                    line_start: ls,
+                    line_end: le,
+                    content: body,
+                }
+            }
+        }
+        // Fallback: try DB lookup in case of suffix/parent name
+        try {
+            init_schema()?
+        } catch {
+            _ => {},
+        }
+        let db_sym = sql"SELECT path, name, kind, line_start, line_end, signature, parent FROM symbols WHERE name = $sym_name AND path = $norm LIMIT 1"
+            .query_opt<CachedSymbol>() catch { _ => .None }
+        if db_sym is .Some(ds) {
+            let ls_i = std.num.max(ds.line_start, 1i64).to_u64()
+            let le_i = std.num.max(ds.line_end, ds.line_start).to_u64()
+            let (ls, le, body) = slice_lines_from_text(text, ls_i, le_i)
+            return SliceOutput {
+                path: norm,
+                hash: h,
+                unchanged: false,
+                line_start: ls,
+                line_end: le,
+                content: body,
+            }
+        }
+        fail BctxError.NotFound { message: "symbol '$sym_name' not found in $file" }
+    }
+
+    if lines is .Some(range_spec) {
+        let (a, b) = parse_line_range(range_spec)?
+        let (ls, le, body) = slice_lines_from_text(text, a, b)
+        return SliceOutput {
+            path: norm,
+            hash: h,
+            unchanged: false,
+            line_start: ls,
+            line_end: le,
+            content: body,
+        }
+    }
+
+    // Default: full file (capped at 400 lines for agent token safety)
+    let (ls, le, body) = slice_lines_from_text(text, 1u64, 400u64)
+    SliceOutput {
+        path: norm,
+        hash: h,
+        unchanged: false,
+        line_start: ls,
+        line_end: le,
+        content: body,
+    }
+}
+
+/// Implements `bctx explain <symbol> [--budget <tokens>]`: definition body + all call sites.
+pub fn explain_symbol(root: str, symbol: str, budget: u64) -> ExplainOutput needs { std.sys.Fs, sql.Db } fails { BctxError } {
+    let _ = sync_index(root)?
+    let defs = sql"SELECT path, name, kind, line_start, line_end, signature, parent FROM symbols WHERE name = $symbol ORDER BY path ASC, line_start ASC"
+        .query_as<CachedSymbol>() catch { e => fail db_err(e) }
+
+    let max_chars = char_budget_for_tokens(budget, 48u64)
+    let used_chars: u64 = 0u64
+    let truncated = false
+    let file_cache: Map<str, str> = Map.new()
+    let definitions: Vec<PackBodyItem> = []
+    let def_keys: Set<str> = Set.new()
+
+    for d in defs {
+        let ls = std.num.max(d.line_start, 1i64).to_u64()
+        let le = std.num.max(d.line_end, d.line_start).to_u64()
+        def_keys.insert("${d.path}:$ls")
+        let text = cached_read_repo_text(root, d.path, mut file_cache)
+        let capped_le = if (le - ls) > 80u64 { ls + 80u64 } else { le }
+        let (as_l, ae_l, body) = slice_lines_from_text(text, ls, capped_le)
+        let cost = d.path.len() + d.name.len() + body.len() + 40u64
+        if used_chars + cost > max_chars && definitions.len() > 0u64 {
+            truncated = true
+            break
+        }
+        let final_body = body.clone()
+        if used_chars + cost > max_chars {
+            let room = if max_chars > used_chars + d.path.len() + 40u64 {
+                max_chars - used_chars - d.path.len() - 40u64
+            } else {
+                0u64
+            }
+            final_body = clamp_utf8(body, room)
+            truncated = true
+        }
+        used_chars += d.path.len() + d.name.len() + final_body.len() + 40u64
+        definitions.push(PackBodyItem {
+            path: d.path.clone(),
+            name: d.name.clone(),
+            kind: d.kind.clone(),
+            line_start: as_l,
+            line_end: ae_l,
+            body: final_body.clone(),
+        })
+    }
+
+    let refs = sql"SELECT path, name, line FROM refs WHERE name = $symbol ORDER BY path ASC, line ASC LIMIT 200"
+        .query_as<CachedRef>() catch { e => fail db_err(e) }
+    let callers: Vec<CallSite> = []
+    for rf in refs {
+        let ln = std.num.max(rf.line, 1i64).to_u64()
+        let key = "${rf.path}:$ln"
+        if def_keys.contains(key) {
+            continue
+        }
+        let text = cached_read_repo_text(root, rf.path, mut file_cache)
+        let snippet = clamp_utf8(get_line_trimmed(text, ln), 120u64)
+        let cost = rf.path.len() + snippet.len() + 20u64
+        if used_chars + cost > max_chars {
+            truncated = true
+            break
+        }
+        used_chars += cost
+        callers.push(CallSite { path: rf.path.clone(), line: ln, snippet })
+    }
+
+    let out = ExplainOutput {
+        symbol: symbol.clone(),
+        budget,
+        estimated_tokens: 0u64,
+        truncated,
+        definitions,
+        callers,
+    }
+    out.estimated_tokens = estimate_tokens(format_explain_text(out))
+    out
+}
+
+/// One changed line range from a unified `git diff`.
+pub struct DiffHunk {
+    pub path: str,
+    pub start_line: u64,
+    pub end_line: u64,
+}
+
+/// Parses unified diff output (`git diff -U0`) into modified file line ranges.
+pub fn parse_unified_diff(diff_text: str) -> Vec<DiffHunk> {
+    let hunks: Vec<DiffHunk> = []
+    let cur_path = ""
+    let lines = diff_text.lines()
+    for line in lines {
+        if line.starts_with("+++ b/") {
+            cur_path = normalize_rel(line[6u64..line.len()].trim())
+            continue
+        }
+        if line.starts_with("+++ /dev/null") {
+            cur_path = ""
+            continue
+        }
+        if line.starts_with("@@ ") && !cur_path.is_empty() {
+            let plus = line.find("+") catch { _ => std.u64.MAX }
+            if plus == std.u64.MAX {
+                continue
+            }
+            let rest = line[(plus + 1u64)..line.len()].clone()
+            let sp = rest.find(" ") catch { _ => rest.len() }
+            let spec = rest[0u64..sp].clone()
+            let comma = spec.find(",") catch { _ => std.u64.MAX }
+            let (start_l, count_l) = if comma == std.u64.MAX {
+                let s = std.num.parse_u64(spec) catch { _ => 1u64 }
+                (s, 1u64)
+            } else {
+                let s = std.num.parse_u64(spec[0u64..comma]) catch { _ => 1u64 }
+                let c = std.num.parse_u64(spec[(comma + 1u64)..spec.len()]) catch { _ => 1u64 }
+                (s, c)
+            }
+            let end_l = if count_l == 0u64 {
+                start_l
+            } else {
+                start_l + count_l - 1u64
+            }
+            let adj_start = if start_l == 0u64 { 1u64 } else { start_l }
+            let adj_end = if end_l < adj_start { adj_start } else { end_l }
+            hunks.push(DiffHunk { path: cur_path.clone(), start_line: adj_start, end_line: adj_end })
+        }
+    }
+    hunks
+}
+
+/// Core pure/MemFs-testable `diff-pack` engine operating on unified diff text.
+pub fn diff_pack_from_text(
+    root: str,
+    base_label: str,
+    diff_text: str,
+    budget: u64,
+) -> DiffOutput needs { std.sys.Fs, sql.Db } fails { BctxError } {
+    let _ = sync_index(root)?
+    let hunks = parse_unified_diff(diff_text)
+
+    let changed_files: Vec<str> = []
+    let changed_set: Set<str> = Set.new()
+    for h in hunks {
+        if !changed_set.contains(h.path) {
+            changed_set.insert(h.path.clone())
+            changed_files.push(h.path.clone())
+        }
+    }
+
+    let max_chars = char_budget_for_tokens(budget, 48u64)
+    let used_chars: u64 = 0u64
+    let truncated = false
+
+    let kept_files: Vec<str> = []
+    for f in changed_files {
+        let cost = f.len() + 6u64
+        if used_chars + cost > max_chars {
+            truncated = true
+            break
+        }
+        used_chars += cost
+        kept_files.push(f.clone())
+    }
+
+    // Find symbols overlapping any changed hunk.
+    let mod_symbols: Vec<DiffSymbolItem> = []
+    let mod_names: Set<str> = Set.new()
+    let seen_syms: Set<str> = Set.new()
+    let def_keys: Set<str> = Set.new()
+    for f in changed_files {
+        let syms = sql"SELECT path, name, kind, line_start, line_end, signature, parent FROM symbols WHERE path = $f"
+            .query_as<CachedSymbol>() catch { _ => [] }
+        for s in syms {
+            let sl = std.num.max(s.line_start, 1i64).to_u64()
+            let el = std.num.max(s.line_end, s.line_start).to_u64()
+            let overlaps = false
+            for h in hunks {
+                if h.path == f && h.start_line <= el && h.end_line >= sl {
+                    overlaps = true
+                    break
+                }
+            }
+            if overlaps {
+                let sk = "${s.path}:${sl}:${s.name}"
+                if !seen_syms.contains(sk) {
+                    let sig = clamp_utf8(s.signature, 100u64)
+                    let cost = s.path.len() + s.name.len() + s.kind.len() + sig.len() + 24u64
+                    if used_chars + cost > max_chars {
+                        truncated = true
+                        break
+                    }
+                    seen_syms.insert(sk)
+                    def_keys.insert("${s.path}:$sl")
+                    mod_names.insert(s.name.clone())
+                    used_chars += cost
+                    mod_symbols.push(DiffSymbolItem {
+                        path: s.path.clone(),
+                        name: s.name.clone(),
+                        kind: s.kind.clone(),
+                        line_start: sl,
+                        line_end: el,
+                        signature: sig,
+                    })
+                }
+            }
+        }
+    }
+
+    // Find direct callers of modified symbols.
+    let callers: Vec<PackNeighborItem> = []
+    let seen_callers: Set<str> = Set.new()
+    let file_cache: Map<str, str> = Map.new()
+    for mn in mod_names.items_view() {
+        let refs = sql"SELECT path, name, line FROM refs WHERE name = $mn LIMIT 25"
+            .query_as<CachedRef>() catch { _ => [] }
+        for rf in refs {
+            let ln = std.num.max(rf.line, 1i64).to_u64()
+            let ck = "${rf.path}:$ln"
+            if def_keys.contains(ck) || seen_callers.contains(ck) {
+                continue
+            }
+            let text = cached_read_repo_text(root, rf.path, mut file_cache)
+            let sig = clamp_utf8(get_line_trimmed(text, ln), 100u64)
+            if sig.is_empty() {
+                continue
+            }
+            let cost = rf.path.len() + sig.len() + 20u64
+            if used_chars + cost > max_chars {
+                truncated = true
+                break
+            }
+            seen_callers.insert(ck)
+            used_chars += cost
+            callers.push(PackNeighborItem {
+                path: rf.path.clone(),
+                line: ln,
+                role: "caller",
+                signature: sig,
+            })
+        }
+    }
+
+    // Find matching test files (changed test files or sibling test files matching stem).
+    let tests: Vec<str> = []
+    let seen_tests: Set<str> = Set.new()
+    let all_files = sql"SELECT path, lang, size, mtime_ns, content_hash, symbol_count FROM files"
+        .query_as<CachedFile>() catch { _ => [] }
+    let stems: Vec<str> = []
+    for f in changed_files {
+        let base = path_basename(f)
+        let dot = base.find(".") catch { _ => base.len() }
+        let stem = to_ascii_lower(base[0u64..dot].clone())
+        if !stem.is_empty() {
+            stems.push(stem)
+        }
+    }
+    for af in all_files {
+        if !is_test_path(af.path) {
+            continue
+        }
+        let matches = changed_set.contains(af.path)
+        if !matches {
+            let ap_lower = to_ascii_lower(af.path)
+            for st in stems {
+                if ap_lower.contains(st) {
+                    matches = true
+                    break
+                }
+            }
+        }
+        if matches && !seen_tests.contains(af.path) {
+            let cost = af.path.len() + 6u64
+            if used_chars + cost > max_chars {
+                truncated = true
+                break
+            }
+            seen_tests.insert(af.path.clone())
+            used_chars += cost
+            tests.push(af.path.clone())
+        }
+    }
+
+    let out = DiffOutput {
+        base: base_label.clone(),
+        budget,
+        estimated_tokens: 0u64,
+        truncated,
+        files: kept_files,
+        symbols: mod_symbols,
+        callers,
+        tests,
+    }
+    out.estimated_tokens = estimate_tokens(format_diff_text(out))
+    out
+}
+
+/// Implements `bctx diff-pack [--base <ref>] [--budget <tokens>]` by running `git diff -U0`.
+pub fn diff_pack(
+    root: str,
+    base_ref: Option<str>,
+    budget: u64,
+) -> DiffOutput needs { std.sys.Fs, std.sys.Process, sql.Db } fails { BctxError } {
+    let args: Vec<str> = ["diff", "-U0", "--no-color"]
+    let label = "HEAD"
+    if base_ref is .Some(b) {
+        if !b.trim().is_empty() {
+            args.push(b.trim())
+            label = b.trim()
+        }
+    } else {
+        args.push("HEAD")
+    }
+    let cmd = std.sys.Command {
+        program: "git",
+        args,
+        cwd: root.clone(),
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 15_000_000_000u64,
+    }
+    let output = std.sys.Process.run_status(cmd) catch {
+        e => fail BctxError.Git { message: "failed to run git diff: $e" },
+    }
+    let diff_text = output.stdout
+    // Fallback for repos with no HEAD commit yet: diff unstaged + staged separately
+    if diff_text.trim().is_empty() && base_ref.is_none() {
+        let staged_cmd = std.sys.Command {
+            program: "git",
+            args: ["diff", "--cached", "-U0", "--no-color"],
+            cwd: root.clone(),
+            env: .None,
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 15_000_000_000u64,
+        }
+        let staged = std.sys.Process.run_status(staged_cmd) catch {
+            e => fail BctxError.Git { message: "failed to run git diff --cached: $e" },
+        }
+        diff_text = staged.stdout
+        if diff_text.trim().is_empty() {
+            let un_cmd = std.sys.Command {
+                program: "git",
+                args: ["diff", "-U0", "--no-color"],
+                cwd: root.clone(),
+                env: .None,
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 15_000_000_000u64,
+            }
+            let un = std.sys.Process.run_status(un_cmd) catch {
+                e => fail BctxError.Git { message: "failed to run git diff: $e" },
+            }
+            diff_text = un.stdout
+        }
+        label = "working-tree"
+    }
+    diff_pack_from_text(root, label, diff_text, budget)?
+}

@@ -1,0 +1,275 @@
+namespace bctx
+
+/// Hard-clamps any rendered output so `estimate_tokens(out) <= budget` is mathematically guaranteed.
+pub fn enforce_budget(text: str, budget: u64) -> str {
+    let max_bytes = budget * 4u64
+    if text.len() <= max_bytes {
+        text.clone()
+    } else {
+        clamp_utf8(text, max_bytes)
+    }
+}
+
+/// Formats `ListOutput` as compact LLM-readable plain text.
+pub fn format_list_text(out: ListOutput) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("# ")
+    b.push_str(out.root)
+    b.push_str(" (")
+    b.push_u64(out.total_files)
+    b.push_str(" files, ")
+    b.push_u64(out.total_symbols)
+    b.push_str(" symbols)\n")
+    for f in out.files {
+        b.push_str(f.path)
+        b.push_str(" [")
+        b.push_str(f.lang)
+        b.push_str("] ")
+        b.push_u64(f.symbols)
+        b.push_byte('\n')
+    }
+    b.to_str() catch { _ => "" }
+}
+
+/// Formats `PackOutput` as compact tiered plain text, strictly enforcing `budget` tokens.
+pub fn format_pack_text(out: PackOutput) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("# pack \"")
+    b.push_str(out.query)
+    b.push_str("\" (budget ")
+    b.push_u64(out.budget)
+    b.push_str("t")
+    if out.truncated {
+        b.push_str(", truncated")
+    }
+    b.push_str(")\n")
+    for t in out.targets {
+        b.push_str("\n## ")
+        b.push_str(t.path)
+        b.push_byte(':')
+        b.push_u64(t.line_start)
+        b.push_byte('-')
+        b.push_u64(t.line_end)
+        b.push_str(" [")
+        b.push_str(t.kind)
+        b.push_str("] ")
+        b.push_str(t.name)
+        b.push_byte('\n')
+        b.push_str(t.body)
+        b.push_byte('\n')
+    }
+    if out.neighbors.len() > 0u64 {
+        b.push_str("\n## neighbors\n")
+        for n in out.neighbors {
+            b.push_str(n.role)
+            b.push_byte(' ')
+            b.push_str(n.path)
+            b.push_byte(':')
+            b.push_u64(n.line)
+            b.push_str("  ")
+            b.push_str(n.signature)
+            b.push_byte('\n')
+        }
+    }
+    if out.pointers.len() > 0u64 {
+        b.push_str("\n## more\n")
+        for p in out.pointers {
+            b.push_str(p.path)
+            b.push_byte(':')
+            b.push_u64(p.line)
+            b.push_byte(' ')
+            b.push_str(p.name)
+            b.push_byte('\n')
+        }
+    }
+    let raw = b.to_str() catch { _ => "" }
+    enforce_budget(raw, out.budget)
+}
+
+/// Formats `PackOutput` as valid JSON guaranteed to fit within `budget` tokens.
+pub fn format_pack_json(mut out: PackOutput) -> str {
+    let encoded = std.json.encode(out)
+    while estimate_tokens(encoded) > out.budget && out.pointers.len() > 0u64 {
+        let _ = out.pointers.pop() ?? PackPointerItem { path: "", line: 0u64, name: "" }
+        out.truncated = true
+        out.estimated_tokens = estimate_tokens(encoded)
+        encoded = std.json.encode(out)
+    }
+    while estimate_tokens(encoded) > out.budget && out.neighbors.len() > 0u64 {
+        let _ = out.neighbors.pop() ?? PackNeighborItem { path: "", line: 0u64, role: "", signature: "" }
+        out.truncated = true
+        encoded = std.json.encode(out)
+    }
+    while estimate_tokens(encoded) > out.budget && out.targets.len() > 0u64 {
+        let last_i = out.targets.len() - 1u64
+        if out.targets[last_i].body.len() > 32u64 {
+            let next_len = out.targets[last_i].body.len() / 2u64
+            out.targets[last_i].body = clamp_utf8(out.targets[last_i].body, next_len)
+            out.truncated = true
+        } else {
+            let _ = out.targets.pop() ?? PackBodyItem { path: "", name: "", kind: "", line_start: 0u64, line_end: 0u64, body: "" }
+            out.truncated = true
+        }
+        encoded = std.json.encode(out)
+    }
+    out.estimated_tokens = estimate_tokens(encoded)
+    let final_enc = std.json.encode(out)
+    if estimate_tokens(final_enc) <= out.budget {
+        final_enc
+    } else {
+        // Ultra-tiny budget fallback: keep minimal valid JSON object
+        let minimal = "{}"
+        if estimate_tokens(minimal) <= out.budget { minimal } else { "" }
+    }
+}
+
+/// Formats `SliceOutput` as plain text (strictly `UNCHANGED <hash>` when unchanged).
+pub fn format_slice_text(out: SliceOutput) -> str {
+    if out.unchanged {
+        return "UNCHANGED ${out.hash}\n"
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("# ")
+    b.push_str(out.path)
+    b.push_byte(':')
+    b.push_u64(out.line_start)
+    b.push_byte('-')
+    b.push_u64(out.line_end)
+    b.push_str(" hash=")
+    b.push_str(out.hash)
+    b.push_byte('\n')
+    b.push_str(out.content)
+    b.push_byte('\n')
+    b.to_str() catch { _ => "" }
+}
+
+/// Formats `ExplainOutput` as compact plain text within `budget` tokens.
+pub fn format_explain_text(out: ExplainOutput) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("# explain ")
+    b.push_str(out.symbol)
+    b.push_str(" (")
+    b.push_u64(out.definitions.len())
+    b.push_str(" defs, ")
+    b.push_u64(out.callers.len())
+    b.push_str(" callers")
+    if out.truncated {
+        b.push_str(", truncated")
+    }
+    b.push_str(")\n")
+    for d in out.definitions {
+        b.push_str("\n## def ")
+        b.push_str(d.path)
+        b.push_byte(':')
+        b.push_u64(d.line_start)
+        b.push_byte('-')
+        b.push_u64(d.line_end)
+        b.push_str(" [")
+        b.push_str(d.kind)
+        b.push_str("]\n")
+        b.push_str(d.body)
+        b.push_byte('\n')
+    }
+    if out.callers.len() > 0u64 {
+        b.push_str("\n## callers\n")
+        for c in out.callers {
+            b.push_str(c.path)
+            b.push_byte(':')
+            b.push_u64(c.line)
+            b.push_str("  ")
+            b.push_str(c.snippet)
+            b.push_byte('\n')
+        }
+    }
+    let raw = b.to_str() catch { _ => "" }
+    enforce_budget(raw, out.budget)
+}
+
+/// Formats `DiffOutput` as compact orchestrator receipt strictly within `budget` tokens.
+pub fn format_diff_text(out: DiffOutput) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("# diff-pack base=")
+    b.push_str(out.base)
+    b.push_str(" (budget ")
+    b.push_u64(out.budget)
+    b.push_str("t")
+    if out.truncated {
+        b.push_str(", truncated")
+    }
+    b.push_str(")\n")
+    if out.files.len() > 0u64 {
+        b.push_str("\n## files\n")
+        for f in out.files {
+            b.push_str(f)
+            b.push_byte('\n')
+        }
+    }
+    if out.symbols.len() > 0u64 {
+        b.push_str("\n## modified\n")
+        for s in out.symbols {
+            b.push_str(s.path)
+            b.push_byte(':')
+            b.push_u64(s.line_start)
+            b.push_byte('-')
+            b.push_u64(s.line_end)
+            b.push_str(" [")
+            b.push_str(s.kind)
+            b.push_str("] ")
+            b.push_str(s.name)
+            b.push_byte('\n')
+        }
+    }
+    if out.callers.len() > 0u64 {
+        b.push_str("\n## callers\n")
+        for c in out.callers {
+            b.push_str(c.path)
+            b.push_byte(':')
+            b.push_u64(c.line)
+            b.push_str("  ")
+            b.push_str(c.signature)
+            b.push_byte('\n')
+        }
+    }
+    if out.tests.len() > 0u64 {
+        b.push_str("\n## tests\n")
+        for t in out.tests {
+            b.push_str(t)
+            b.push_byte('\n')
+        }
+    }
+    let raw = b.to_str() catch { _ => "" }
+    enforce_budget(raw, out.budget)
+}
+
+/// Formats `DiffOutput` as valid JSON guaranteed to fit within `budget` tokens.
+pub fn format_diff_json(mut out: DiffOutput) -> str {
+    let encoded = std.json.encode(out)
+    while estimate_tokens(encoded) > out.budget && out.tests.len() > 0u64 {
+        let _ = out.tests.pop() ?? ""
+        out.truncated = true
+        encoded = std.json.encode(out)
+    }
+    while estimate_tokens(encoded) > out.budget && out.callers.len() > 0u64 {
+        let _ = out.callers.pop() ?? PackNeighborItem { path: "", line: 0u64, role: "", signature: "" }
+        out.truncated = true
+        encoded = std.json.encode(out)
+    }
+    while estimate_tokens(encoded) > out.budget && out.symbols.len() > 0u64 {
+        let _ = out.symbols.pop() ?? DiffSymbolItem { path: "", name: "", kind: "", line_start: 0u64, line_end: 0u64, signature: "" }
+        out.truncated = true
+        encoded = std.json.encode(out)
+    }
+    while estimate_tokens(encoded) > out.budget && out.files.len() > 0u64 {
+        let _ = out.files.pop() ?? ""
+        out.truncated = true
+        encoded = std.json.encode(out)
+    }
+    out.estimated_tokens = estimate_tokens(encoded)
+    let final_enc = std.json.encode(out)
+    if estimate_tokens(final_enc) <= out.budget {
+        final_enc
+    } else {
+        let minimal = "{}"
+        if estimate_tokens(minimal) <= out.budget { minimal } else { "" }
+    }
+}

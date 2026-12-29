@@ -1,0 +1,265 @@
+namespace bctx
+
+/// Cached file row stored in SQLite (`.bctx/index.db`).
+@derive(sql.Row, std.Eq, std.Show)
+pub struct CachedFile {
+    pub path: str,
+    pub lang: str,
+    pub size: i64,
+    pub mtime_ns: i64,
+    pub content_hash: str,
+    pub symbol_count: i64,
+}
+
+/// Cached symbol row stored in SQLite.
+@derive(sql.Row, std.Eq, std.Show)
+pub struct CachedSymbol {
+    pub path: str,
+    pub name: str,
+    pub kind: str,
+    pub line_start: i64,
+    pub line_end: i64,
+    pub signature: str,
+    pub parent: str,
+}
+
+/// Cached reference row stored in SQLite.
+@derive(sql.Row, std.Eq, std.Show)
+pub struct CachedRef {
+    pub path: str,
+    pub name: str,
+    pub line: i64,
+}
+
+/// Cached import row stored in SQLite.
+@derive(sql.Row, std.Eq, std.Show)
+pub struct CachedImport {
+    pub path: str,
+    pub target: str,
+    pub line: i64,
+}
+
+/// Summary statistics from an incremental index sync.
+@derive(std.Eq, std.Show)
+pub struct SyncStats {
+    pub total_files: u64,
+    pub unchanged_files: u64,
+    pub reindexed_files: u64,
+    pub deleted_files: u64,
+}
+
+priv fn db_err(e: sql.Error) -> BctxError {
+    BctxError.Db { message: "$e" }
+}
+
+/// Initializes the SQLite schema for the `bctx` index cache.
+pub fn init_schema() needs { sql.Db } fails { BctxError } {
+    sql.exec_script("""
+CREATE TABLE IF NOT EXISTS files (
+    path TEXT PRIMARY KEY,
+    lang TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    symbol_count INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS symbols (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    line_start INTEGER NOT NULL,
+    line_end INTEGER NOT NULL,
+    signature TEXT NOT NULL,
+    parent TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_symbols_path ON symbols(path);
+CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+CREATE TABLE IF NOT EXISTS refs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL,
+    name TEXT NOT NULL,
+    line INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_refs_path ON refs(path);
+CREATE INDEX IF NOT EXISTS idx_refs_name ON refs(name);
+CREATE TABLE IF NOT EXISTS imports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL,
+    target TEXT NOT NULL,
+    line INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_imports_path ON imports(path);
+""") catch { e => fail db_err(e) }
+}
+
+/// Pending file update prepared before entering the write transaction.
+priv struct PendingFile {
+    path: str,
+    lang: str,
+    size: i64,
+    mtime_ns: i64,
+    content_hash: str,
+    extracted: ExtractResult,
+    content_changed: bool,
+}
+
+/// Performs an on-demand `.gitignore`-aware incremental sync into the active `sql.Db`.
+/// Fast path: unchanged `(path, mtime_ns, size)` skips file reading, hashing, and extraction.
+pub fn sync_index(root: str) -> SyncStats needs { std.sys.Fs, sql.Db } fails { BctxError } {
+    init_schema()?
+    let walked = walk_dir(root)
+    let existing_rows = sql"SELECT path, lang, size, mtime_ns, content_hash, symbol_count FROM files"
+        .query_as<CachedFile>() catch { e => fail db_err(e) }
+
+    let cached: Map<str, CachedFile> = Map.new()
+    for row in move existing_rows {
+        let k = row.path.clone()
+        cached.insert(move k, move row)
+    }
+
+    let seen_paths: Set<str> = Set.new()
+    let pending: Vec<PendingFile> = []
+    let unchanged: u64 = 0u64
+
+    for wf in walked {
+        seen_paths.insert(wf.rel_path.clone())
+        let size_i = wf.size.to_i64()
+        let prev_opt = cached.get_view(wf.rel_path)
+        let stat_hit = match prev_opt {
+            .Some(prev) => prev.size == size_i && prev.mtime_ns == wf.mtime_ns && wf.size > 0u64,
+            .None => false,
+        }
+        if stat_hit {
+            unchanged += 1u64
+            continue
+        }
+
+        // Read bytes (bounded to 2 MiB per file for safety/speed)
+        let bytes_opt: Option<std.bytes.Bytes> = try {
+            let b = std.sys.Fs.read_regular_bounded(wf.abs_path, 2_097_152u64)?
+            Option.Some(b)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let .Some(buf) = bytes_opt else { continue }
+        let slice = buf.view_of()
+        if is_binary_bytes(slice) {
+            continue
+        }
+        let h = content_hash(slice)
+        let hash_hit = match prev_opt {
+            .Some(prev) => prev.content_hash == h,
+            .None => false,
+        }
+        if hash_hit {
+            // Only metadata (size/mtime) changed; skip re-extraction.
+            pending.push(PendingFile {
+                path: wf.rel_path.clone(),
+                lang: wf.lang.clone(),
+                size: size_i,
+                mtime_ns: wf.mtime_ns,
+                content_hash: h,
+                extracted: ExtractResult { symbols: [], refs: [], imports: [] },
+                content_changed: false,
+            })
+            unchanged += 1u64
+            continue
+        }
+
+        let text = buf.to_str() catch { _ => continue }
+        let extracted = extract_file(wf.rel_path, wf.lang, text)
+        pending.push(PendingFile {
+            path: wf.rel_path.clone(),
+            lang: wf.lang.clone(),
+            size: size_i,
+            mtime_ns: wf.mtime_ns,
+            content_hash: h,
+            extracted,
+            content_changed: true,
+        })
+    }
+
+    let deleted: Vec<str> = []
+    cached.for_each { k, _v =>
+        if !seen_paths.contains(k) {
+            deleted.push(k.clone())
+        }
+    }
+
+    let reindexed: u64 = 0u64
+    for p in pending {
+        if p.content_changed {
+            reindexed += 1u64
+        }
+    }
+    let deleted_count = deleted.len()
+    let total_files = seen_paths.len()
+
+    if pending.len() > 0u64 || deleted.len() > 0u64 {
+        sql.tx_write { mut tx =>
+            for dpath in deleted {
+                let _ = tx.exec(sql"DELETE FROM symbols WHERE path = $dpath")?
+                let _ = tx.exec(sql"DELETE FROM refs WHERE path = $dpath")?
+                let _ = tx.exec(sql"DELETE FROM imports WHERE path = $dpath")?
+                let _ = tx.exec(sql"DELETE FROM files WHERE path = $dpath")?
+            }
+            for item in move pending {
+                if !item.content_changed {
+                    let _ = tx.exec(sql"UPDATE files SET size = ${item.size}, mtime_ns = ${item.mtime_ns} WHERE path = ${item.path}")?
+                    continue
+                }
+                let sym_count = item.extracted.symbols.len().to_i64()
+                let _ = tx.exec(sql"DELETE FROM symbols WHERE path = ${item.path}")?
+                let _ = tx.exec(sql"DELETE FROM refs WHERE path = ${item.path}")?
+                let _ = tx.exec(sql"DELETE FROM imports WHERE path = ${item.path}")?
+                let _ = tx.exec(sql"DELETE FROM files WHERE path = ${item.path}")?
+                let _ = tx.exec(
+                    sql"INSERT INTO files(path, lang, size, mtime_ns, content_hash, symbol_count) VALUES(${item.path}, ${item.lang}, ${item.size}, ${item.mtime_ns}, ${item.content_hash}, $sym_count)"
+                )?
+                for sym in move item.extracted.symbols {
+                    let ls = sym.line_start.to_i64()
+                    let le = sym.line_end.to_i64()
+                    let _ = tx.exec(
+                        sql"INSERT INTO symbols(path, name, kind, line_start, line_end, signature, parent) VALUES(${sym.path}, ${sym.name}, ${sym.kind}, $ls, $le, ${sym.signature}, ${sym.parent})"
+                    )?
+                }
+                for r in move item.extracted.refs {
+                    let ln = r.line.to_i64()
+                    let _ = tx.exec(
+                        sql"INSERT INTO refs(path, name, line) VALUES(${r.path}, ${r.name}, $ln)"
+                    )?
+                }
+                for im in move item.extracted.imports {
+                    let ln = im.line.to_i64()
+                    let _ = tx.exec(
+                        sql"INSERT INTO imports(path, target, line) VALUES(${im.path}, ${im.target}, $ln)"
+                    )?
+                }
+            }
+        } catch { e => fail db_err(e) }
+    }
+
+    SyncStats {
+        total_files,
+        unchanged_files: unchanged,
+        reindexed_files: reindexed,
+        deleted_files: deleted_count,
+    }
+}
+
+/// Ensures the `.bctx` cache directory exists and returns the path to `index.db`.
+pub fn ensure_cache_db_path(root: str) -> str needs { std.sys.Fs } fails { BctxError } {
+    let dir = join_slash(root, ".bctx")
+    let exists = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        std.sys.Fs.make_dir_all(dir) catch {
+            e => fail BctxError.Io { message: "failed to create .bctx dir: $e" },
+        }
+    }
+    join_slash(dir, "index.db")
+}
